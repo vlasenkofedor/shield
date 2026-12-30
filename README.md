@@ -206,7 +206,7 @@ Every crate is verified with `cargo clippy --all-targets --all-features -- -D wa
 | **`shield-rules`** | `6` | Tier-0 net/host rules, `YARA`/`Sigma`/`Suricata` `SHRL v2` roundtrip (`wide`, `nocase`, `??`, `pcre`, regex), **`2,000`** mutated rule/SHRL fuzz inputs |
 | **`shield-ingest`** | `2` | `pcap`/`Zeek`/`JSONL` parsing + feature mapping, **`2,000`** mutated stream fuzz inputs |
 | **`shield-sensors-linux`** | `3` | `BoundedTelemetryRing` overflow & clock skew, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET`, **`2,000`** mutated sensor fuzz inputs |
-| **`shield-core` / `ustate` / `policy` / `cli`** | `10` | `256B` SoA passports, `ESDR`, `Goose v3/v5` & `Novelty AE` parity, `StrictOffline` C-05 guardrails, RFC 6455 WS live broadcast, full CLI E2E |
+| **`shield-core` / `ustate` / `policy` / `auth` / `cli`** | `13` | `256B` SoA passports, `ESDR`, `Goose v3/v5` & `Novelty AE` parity, `StrictOffline` C-05 guardrails, `PBKDF2-600k` + `Ed25519 + PQ-WOTS+` hybrid, RBAC, RFC 6455 WS & secured Hub E2E |
 
 ### Real Linux Server Verification (`Ubuntu 7.0.0-29-generic x86_64`, 40 Cores)
 Verified live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` present):
@@ -221,12 +221,74 @@ Verified live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` pr
 
 ---
 
+## 🖥️ Dashboard Monitoring & Active Blocking Configuration
+
+### 1. Starting the Monitoring Dashboard
+
+#### Single-Host Offline Watchdog (`ObserveOnly` — Safe Default)
+Starts a local loopback HTTP + WebSocket dashboard (`127.0.0.1:8787`), Prometheus exporter (`/metrics`), JSON report (`/api/state`), and bounded `SHA-256` hash-chained logs (`< 11 MiB` total disk usage via automatic ring rotation):
+```bash
+./target/release/shield-cli watch \
+  --tag swift-sandbox \
+  --ws 127.0.0.1:8787 \
+  --cycles 0 \
+  --interval-ms 5000 \
+  --rules ./unified_rules.shld \
+  ./bytescope_elf_ed25519.shld ./watch_in ./watch_out
+```
+Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row displays full forensic telemetry:
+- **Exact absolute file path** and **byte offset** (`path=/abs/path/to/file @ 0x0`)
+- **Artifact `SHA-256`** digest and binary format (`ELF64` / `PE` / `Mach-O` / log)
+- **Matched rule IDs & MITRE ATT&CK tags** (`rules=[SIG-REV@0x0]`, `T1059.004`)
+- **Enforcement result** (`AlertOnly` or `QUARANTINED -> /quarantine/...`)
+
+#### Multi-Host Zero-Trust Hub (`hub` + `enroll`)
+Starts the authenticated multi-host collector with **First-Run Forced Password Rotation** (`PBKDF2-HMAC-SHA256` 600,000 iterations, `HttpOnly; SameSite=Strict` cookies, CSRF protection, RBAC, and `Ed25519 + PQ-WOTS+` node pinning):
+```bash
+# 1. Start the Hub (prints a one-time 20-char bootstrap password for 'admin')
+./target/release/shield-cli hub --bind 127.0.0.1:8787 ./hub_data
+
+# 2. Log in at http://127.0.0.1:8787/login -> forced redirect to /change-password
+# 3. Generate a one-time invite token via POST /api/nodes/invite (Admin only)
+# 4. Enroll a remote machine (generates Ed25519 + PQ-WOTS+ keys locally):
+./target/release/shield-cli enroll --hub 10.0.1.10:8787 --token <ONE_TIME_INVITE> --tag prod-db-01 ./node_keys
+```
+
+### 2. Configuring Active Blocking & Quarantine (`--strict`)
+
+**SHIELD-Prime** defaults to **`ObserveOnly`** (never modifies files or kills processes). Follow this 3-stage rollout to enable active blocking safely:
+
+1. **Stage 1 — Shadow / Sandbox (`ObserveOnly`):** Run `watch` without `--strict` and inspect **Top Noisy Rules** in the dashboard.
+2. **Stage 2 — Suppress Legitimate Noise (`--allowlist`):** Create `allow.txt` to suppress verified benign artifacts/rules (all suppressions remain counted in `suppressed_allowlist` for auditability):
+   ```text
+   # allow.txt
+   rule:DEMO_NOISY_RULE
+   comm:backup-agent
+   sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+   ```
+3. **Stage 3 — Enable Active Quarantine (`--strict --quarantine-dir`):**
+   ```bash
+   ./target/release/shield-cli watch \
+     --strict \
+     --quarantine-dir /var/lib/shield/quarantine \
+     --allowlist ./allow.txt \
+     --tag prod-gateway \
+     --ws 127.0.0.1:8787 \
+     --cycles 0 \
+     --rules ./unified_rules.shld \
+     ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
+   ```
+   - When a **Critical** (`confidence >= 0.90`) or **High** (`confidence >= 0.85`) threat triggers and **`C-05` guardrails pass** (`telemetry_gap == false` and `effective_evidence_quality >= 0.70`), `shield-cli` automatically **moves the offending file** into `/var/lib/shield/quarantine/<sha256>_<name>.quarantined`, strips execute permissions (`chmod 0400`), writes a `.meta.json` forensic sidecar with the original path and `SHA-256`, and records `QUARANTINED -> <dest>` in the dashboard and `SHA-256` hash-chained ledger.
+   - For **CI/CD pipeline blocking**, use `shield-cli triage --fail-on high <dir>` (exits with code `3` when findings meet or exceed the threshold).
+
+---
+
 ## 🚀 Quick Start
 
 > **Note:** This repository contains the open-source Rust engine, compilers, sensors, and UI. Pre-trained model weights (`.shld` / `.bin`) and training datasets are excluded from Git; generate your own Ed25519 keys and compile YARA/Sigma/Suricata rule packs locally:
 
 ```bash
-# 1. Build & run the full workspace test suite (29/29 tests)
+# 1. Build & run the full workspace test suite (32/32 tests)
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --release --workspace
 cargo build --release -p shield-cli

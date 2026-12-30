@@ -587,8 +587,23 @@ pub fn render_offline_dashboard_html_with_fleet(
                 .join(" ")
         };
         let conf_pct = (b.confidence * 100.0).clamp(0.0, 100.0);
+        let path_line = b
+            .event_ids
+            .first()
+            .map(|p| {
+                let off = b
+                    .artifact_offset
+                    .map(|o| format!(" @ 0x{o:x}"))
+                    .unwrap_or_default();
+                format!(
+                    "<div class=\"mono\" style=\"font-size:10px;color:#94a3b8;margin-top:3px;word-break:break-all\">{}{}</div>",
+                    escape_html(p),
+                    off
+                )
+            })
+            .unwrap_or_default();
         rows.push_str(&format!(
-            "<tr><td><code class=\"id\">{id}</code></td><td><span class=\"badge {sev_cls}\">{sev}</span></td><td><div class=\"bar-wrap\"><div class=\"bar-fill {sev_cls}\" style=\"width:{conf_pct:.1}%\"></div></div><span class=\"num\">{conf_pct:.1}%</span></td><td class=\"num\">{nov:.2}</td><td><span class=\"act {act_cls}\">{act:?}</span></td><td>{tags}</td><td class=\"sum\">{sum}</td></tr>\n",
+            "<tr><td><code class=\"id\">{id}</code></td><td><span class=\"badge {sev_cls}\">{sev}</span></td><td><div class=\"bar-wrap\"><div class=\"bar-fill {sev_cls}\" style=\"width:{conf_pct:.1}%\"></div></div><span class=\"num\">{conf_pct:.1}%</span></td><td class=\"num\">{nov:.2}</td><td><span class=\"act {act_cls}\">{act:?}</span></td><td>{tags}</td><td class=\"sum\">{sum}{path_line}</td></tr>\n",
             id = escape_html(&b.incident_id),
             sev = b.severity.as_str(),
             conf_pct = conf_pct,
@@ -596,6 +611,7 @@ pub fn render_offline_dashboard_html_with_fleet(
             act = act,
             tags = tags_html,
             sum = escape_html(&b.summary),
+            path_line = path_line,
         ));
         if idx > 0 {
             chart_pts.push(',');

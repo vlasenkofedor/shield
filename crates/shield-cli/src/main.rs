@@ -1441,9 +1441,10 @@ fn cmd_watch(args: &[String]) {
     let (opt_tag, rest) = strip_named_flag(&rest, "--tag");
     let (opt_allow, rest) = strip_named_flag(&rest, "--allowlist");
     let (opt_ship, rest) = strip_named_flag(&rest, "--ship-to");
+    let (opt_qdir, rest) = strip_named_flag(&rest, "--quarantine-dir");
     let (strict, rest) = has_flag(&rest, "--strict");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch [--strict] [--ws 127.0.0.1:8787] [--ship-to host:port] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
         process::exit(2);
     }
     let pk = opt_pk.unwrap_or_else(dev_public_key);
@@ -1496,6 +1497,14 @@ fn cmd_watch(args: &[String]) {
                 }
                 let t_ev = Instant::now();
                 let Ok(bytes) = fs::read(&p) else { continue };
+                let file_sha256 = hex_encode(&sha256(&bytes));
+                if allowlist.check_sha256(&file_sha256) {
+                    continue;
+                }
+                let abs_path = fs::canonicalize(&p)
+                    .unwrap_or_else(|_| p.clone())
+                    .display()
+                    .to_string();
                 total_scanned += 1;
                 let struct_rep = inspect_structure(&bytes);
                 let mut yhits = Vec::new();
@@ -1537,12 +1546,19 @@ fn cmd_watch(args: &[String]) {
                     Severity::Info
                 };
                 let mut mitre_tags: Vec<String> = struct_rep.findings.iter().map(|f| f.id.to_string()).collect();
+                let mut rule_details: Vec<String> = Vec::new();
                 for yh in &yhits {
+                    rule_details.push(format!("{}@0x{:x}", yh.rule_id, yh.first_offset));
                     if !yh.mitre.is_empty() && !mitre_tags.iter().any(|t| t == &yh.mitre) {
                         mitre_tags.push(yh.mitre.clone());
                     }
                 }
-                let bundle = EvidenceBundle {
+                let primary_offset = yhits
+                    .first()
+                    .map(|h| h.first_offset as u64)
+                    .or_else(|| hotspots.first().map(|h| h.offset as u64));
+
+                let mut bundle = EvidenceBundle {
                     incident_id: format!("SHLD-{}-{}", identity.host_id, incidents.len() + 1),
                     model_version: verified.header().model_name.clone(),
                     schema_version: verified.header().schema.clone(),
@@ -1554,20 +1570,53 @@ fn cmd_watch(args: &[String]) {
                     telemetry_gap: false,
                     graph_truncated: false,
                     mitre_tags,
-                    event_ids: vec![key],
-                    artifact_offset: hotspots.first().map(|h| h.offset as u64),
+                    event_ids: vec![abs_path.clone()],
+                    artifact_offset: primary_offset,
                     summary: format!(
-                        "[{} | {}] {} ({:?}, {}B, ext_hits={}, caps={})",
+                        "[{} | {}] path={} sha256={} ({:?}, {}B, rules=[{}], caps={})",
                         identity.hostname,
                         identity.env_tag,
-                        p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+                        abs_path,
+                        &file_sha256[..16],
                         struct_rep.format,
                         bytes.len(),
-                        yhits.len(),
+                        rule_details.join(","),
                         struct_rep.findings.len()
                     ),
                 };
                 let action = policy.evaluate(&bundle);
+
+                // Active Enforcement: move offending artifact to non-executable quarantine when --strict --quarantine-dir is enabled
+                if strict && action != PolicyAction::AlertOnly {
+                    if let Some(ref qdir_str) = opt_qdir {
+                        let qdir = std::path::Path::new(qdir_str);
+                        if fs::create_dir_all(qdir).is_ok() {
+                            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("artifact");
+                            let qpath = qdir.join(format!("{}_{}.quarantined", &file_sha256[..12], fname));
+                            if fs::rename(&p, &qpath).is_ok()
+                                || (fs::copy(&p, &qpath).is_ok() && fs::remove_file(&p).is_ok())
+                            {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    let _ = fs::set_permissions(&qpath, fs::Permissions::from_mode(0o400));
+                                }
+                                let meta_path = qdir.join(format!("{}_{}.meta.json", &file_sha256[..12], fname));
+                                let _ = fs::write(
+                                    &meta_path,
+                                    format!(
+                                        "{{\"original_path\":\"{}\",\"sha256\":\"{}\",\"action\":\"{:?}\",\"rules\":\"{}\"}}\n",
+                                        abs_path,
+                                        file_sha256,
+                                        action,
+                                        rule_details.join(",")
+                                    ),
+                                );
+                                bundle.summary.push_str(&format!(" | QUARANTINED -> {}", qpath.display()));
+                            }
+                        }
+                    }
+                }
                 let ecs = bundle.to_ecs_json();
                 let mut chain_in = Vec::with_capacity(32 + ecs.len());
                 chain_in.extend_from_slice(&prev_hash);
