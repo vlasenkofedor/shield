@@ -98,6 +98,58 @@ ui/
 
 ---
 
+## How Detection Triggers & Response Output
+
+Every event, network flow, or binary artifact passes through a deterministic, fail-safe pipeline before any policy action is emitted:
+
+### 1. Multi-Stage Trigger Pipeline
+1. **Stage 0 — Deterministic Tier-0 & External `SHRL v2` Rules (`5.3 ns/event`):**
+   - **Network:** Flags `SYN+FIN` scans, UDP amplification (`>30x`), high-entropy DNS tunnels, periodic `QUIC/TLS` C2 beacons, and compiled **Suricata** rules (`content` + `|hex|` + `nocase` + `pcre`).
+   - **Host:** Flags `nginx->bash`, `memfd_create` execution, `/etc/shadow` reads, `/etc/ld.so.preload` writes, `ptrace` attaches, container `insmod`, and compiled **Sigma** rules (`|re`, `|startswith`, `|endswith`, `|contains`).
+   - **Binary:** Parses `ELF`/`PE`/`Mach-O` headers (`W+X` segments, Shannon entropy `> 7.25`, null-delimited linked symbols) and compiled **YARA** rules (`wide` UTF-16LE, `nocase`, `??` wildcards, `/regex/i`).
+2. **Stage 1 — L3 `Xor8` Sieve & `256B` Entity Passport (`Score-Before-Update`):**
+   - Known-clean chunks/flows are skipped at memory bandwidth (`~1.92B ops/s`).
+   - Each process or flow updates its `256B` SoA state only *after* scoring; anomaly storms are damped by `EsdrRouter` and `Slow State` quarantine.
+3. **Stage 2 & 3 — `NEON INT8` Neural Scoring & Hotspot Localization:**
+   - `UState` (`Goose-µCell v3/v5` + `Benign Novelty AE`) catches zero-day behavioral drift and encrypted C2 without signatures.
+   - `ByteScope` scores binary feature vectors (`14.73 µs/binary`) and runs `localize_hotspots` (512-byte sliding window) to pinpoint exact byte offsets (`artifact_offset`) of packed or shellcode-like blocks.
+
+### 2. Policy Evaluation & `C-05` Safety Guardrail
+`PolicyEngine` evaluates the resulting `EvidenceBundle` (`severity`, `confidence`, `novelty`, `evidence_quality`, `telemetry_gap`):
+
+| Mode | Condition | Emitted `PolicyAction` |
+| :--- | :--- | :--- |
+| **Any mode** | `telemetry_gap == true` **or** `effective_evidence_quality() < 0.70` | **`AlertOnly`** *(C-05 fail-safe: never blocks blind)* |
+| `ObserveOnly` *(default)* | Any severity (unless `auto_response_enabled && Critical && conf >= 0.95`) | **`AlertOnly`** *(or `QuarantineRequested`)* |
+| `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on network flow (`SURICATA:` / `T1071`) | **`DropFlow`** |
+| `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on host process | **`KillProcess`** |
+| `StrictOffline` (`--strict`) | `High`/`Critical` + `conf >= 0.85` on binary artifact (`BS-CAP-*` / `artifact_offset`) | **`IsolateArtifact`** |
+| `StrictOffline` (`--strict`) | `High`/`Critical` + `conf >= 0.85` (other) | **`QuarantineRequested`** |
+
+### 3. Response Output When a Threat Triggers
+
+When triggered, `shield-cli` simultaneously emits:
+1. **Console / CLI Telemetry:**
+   ```text
+   === SHIELD-ByteScope 3-Stage Native Rust Binary Scan ===
+     Target file:     ./suspect.elf (Elf64, 65536 bytes, sections=14)
+     Stage 0 Struct:  3 capability indicators (W+X=true, packed=true)
+     External YARA:   1 hits (first=Yara_Wide_And_Wildcard @ 0x1040)
+     File entropy:    7.482 bits/byte
+     Stage 2 Neural:  score=0.9340 (severity=Critical, action=IsolateArtifact)
+     Stage 3 Hotspot: offset=0x1000 len=512 entropy=7.89 reason=high-entropy packed/encrypted block
+   ```
+2. **ECS 8.11 JSON (streamed live over `ws://127.0.0.1:8787/ws` to the Quasar/Chart.js SOC UI and saved via `--ecs`):**
+   ```json
+   {"ecs":{"version":"8.11"},"event":{"kind":"alert","module":"shield_prime","id":"SHLD-WATCH-1","severity":10,"risk_score":93.40},"message":"Watch scan 01_reverse_shell.log (Unknown, 45B, yara/sigma/suricata=1, caps=0)","shield":{"model":"bytescope_elf_native_int8_v1","schema":"shield.event.v1","confidence":0.9200,"novelty":0.0000,"evidence_quality":1.0000,"telemetry_gap":false,"graph_truncated":false},"threat":{"technique":{"id":["T1059.004"]}}}
+   ```
+3. **SHA-256 Hash-Chained Audit Ledger (`incidents.chain.jsonl`):**
+   Every incident links `SHA-256(prev_chain_hash || ecs_json)` so offline tampering with historical alerts is immediately detectable.
+4. **SARIF 2.1.0 & CEF Syslog:**
+   Standard `SARIF 2.1.0` reports for CI/CD gates (`scan` / `scan-dir`) and `CEF:0|SHIELD|SHIELD-Prime|...` lines for ArcSight/QRadar/Wazuh ingestion.
+
+---
+
 ## Quick Start
 
 > **Note:** This repository contains the open-source Rust engine, compilers, sensors, and UI. Pre-trained model weights (`.shld` / `.bin`) and training datasets are excluded from Git; generate your own Ed25519 keys and compile YARA/Sigma/Suricata rule packs locally:
@@ -122,14 +174,6 @@ cargo build --release -p shield-cli
 # 5. Start autonomous offline watchdog with local WebSocket & HTML dashboard
 ./target/release/shield-cli watch --strict --ws 127.0.0.1:8787 --cycles 0 --key prod.pub --rules unified.shld <bytescope.shld> ./watch_in ./watch_out
 ```
-
----
-
-## Brand & Media Assets
-
-- Repository Logo: [`assets/brand/shield_prime_logo.png`](assets/brand/shield_prime_logo.png)
-- GitHub Hero Poster: [`assets/brand/shield_prime_poster.png`](assets/brand/shield_prime_poster.png)
-- LinkedIn Banner: [`assets/brand/shield_prime_linkedin_banner.png`](assets/brand/shield_prime_linkedin_banner.png)
 
 ---
 
