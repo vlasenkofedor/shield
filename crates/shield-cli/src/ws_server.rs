@@ -251,6 +251,21 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
             let Ok(mut auth) = auth_mtx.lock() else { return };
             match auth.change_password(&cookie_token, csrf_hdr, &old_pw, &new_pw, now) {
                 Ok(()) => send_json(&mut stream, "200 OK", "{\"ok\":true}"),
+                Err(AuthError::WeakPassword) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":\"Password must be at least 8 characters and different from the current password\"}",
+                ),
+                Err(AuthError::InvalidCredentials) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":\"Current bootstrap password is incorrect\"}",
+                ),
+                Err(AuthError::InvalidCsrf) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":\"Session CSRF expired, please sign in again\"}",
+                ),
                 Err(e) => send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{e:?}\"}}")),
             }
             return;
@@ -566,17 +581,21 @@ fn render_login_html() -> String {
     concat!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SHIELD-Prime Login</title><style>",
         "body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 0%,#0f1e36,#06090f 60%);color:#e2e8f0;font-family:-apple-system,Inter,sans-serif}",
-        ".card{width:360px;background:#0d131d;border:1px solid #1e293b;border-radius:16px;padding:28px;box-shadow:0 20px 60px rgba(0,0,0,.6)}",
+        ".card{width:370px;background:#0d131d;border:1px solid #1e293b;border-radius:16px;padding:28px;box-shadow:0 20px 60px rgba(0,0,0,.6)}",
         ".hdr{display:flex;align-items:center;gap:12px;margin-bottom:20px} img{width:42px;height:42px;border-radius:10px}",
+        ".pw-wrap{position:relative;margin:6px 0 14px} .pw-wrap input{margin:0;padding-right:40px}",
+        ".eye{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;color:#94a3b8;cursor:pointer;font-size:15px;padding:4px;width:auto}",
+        ".eye:hover{color:#22d3ee}",
         "input{width:100%;box-sizing:border-box;padding:10px 12px;margin:6px 0 14px;border-radius:8px;border:1px solid #334155;background:#06090f;color:#e2e8f0}",
-        "button{width:100%;padding:11px;border-radius:8px;border:none;background:linear-gradient(135deg,#06b6d4,#3b82f6);color:#04101d;font-weight:700;cursor:pointer}",
+        "button.pri{width:100%;padding:11px;border-radius:8px;border:none;background:linear-gradient(135deg,#06b6d4,#3b82f6);color:#04101d;font-weight:700;cursor:pointer}",
         "#err{color:#fb7185;font-size:12px;margin-top:10px;min-height:16px}",
         "</style></head><body><div class=\"card\">",
         "<div class=\"hdr\"><img src=\"/logo.png\" alt=\"SHIELD\"/><div><b>SHIELD-Prime Hub</b><div style=\"font-size:11px;color:#94a3b8\">Zero-Trust Offline Auth</div></div></div>",
         "<label>Username</label><input id=\"u\" value=\"admin\"/>",
-        "<label>Password</label><input id=\"p\" type=\"password\"/>",
-        "<button onclick=\"doLogin()\">Sign In</button><div id=\"err\"></div></div>",
-        "<script>async function doLogin(){var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u.value,password:p.value})});var d=await r.json();if(d.ok){sessionStorage.setItem('csrf',d.csrf);location.href=d.must_change_password?'/change-password':'/';}else{err.textContent='Login failed: '+(d.error||r.status);}}</script>",
+        "<label>Password</label><div class=\"pw-wrap\"><input id=\"p\" type=\"password\"/><button type=\"button\" class=\"eye\" onclick=\"togglePw('p',this)\" title=\"Show/Hide\">&#128065;</button></div>",
+        "<button class=\"pri\" onclick=\"doLogin()\">Sign In</button><div id=\"err\"></div></div>",
+        "<script>function togglePw(id,b){var el=document.getElementById(id);el.type=el.type==='password'?'text':'password';b.style.color=el.type==='text'?'#22d3ee':'#94a3b8';}",
+        "async function doLogin(){var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u.value,password:p.value})});var d=await r.json();if(d.ok){sessionStorage.setItem('csrf',d.csrf);location.href=d.must_change_password?'/change-password':'/';}else{err.textContent='Login failed: '+(d.error||r.status);}}</script>",
         "</body></html>"
     ).to_string()
 }
@@ -585,17 +604,21 @@ fn render_change_pw_html() -> String {
     concat!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Change Password — SHIELD-Prime</title><style>",
         "body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(circle at 20% 0%,#0f1e36,#06090f 60%);color:#e2e8f0;font-family:-apple-system,Inter,sans-serif}",
-        ".card{width:380px;background:#0d131d;border:1px solid #1e293b;border-radius:16px;padding:28px}",
+        ".card{width:390px;background:#0d131d;border:1px solid #1e293b;border-radius:16px;padding:28px}",
+        ".pw-wrap{position:relative;margin:6px 0 14px} .pw-wrap input{margin:0;padding-right:40px}",
+        ".eye{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:none;border:none;color:#94a3b8;cursor:pointer;font-size:15px;padding:4px;width:auto}",
+        ".eye:hover{color:#22d3ee}",
         "input{width:100%;box-sizing:border-box;padding:10px 12px;margin:6px 0 14px;border-radius:8px;border:1px solid #334155;background:#06090f;color:#e2e8f0}",
-        "button{width:100%;padding:11px;border-radius:8px;border:none;background:linear-gradient(135deg,#10b981,#06b6d4);color:#04101d;font-weight:700;cursor:pointer}",
-        "#err{color:#fb7185;font-size:12px;margin-top:10px}",
+        "button.pri{width:100%;padding:11px;border-radius:8px;border:none;background:linear-gradient(135deg,#10b981,#06b6d4);color:#04101d;font-weight:700;cursor:pointer}",
+        "#err{color:#fb7185;font-size:12px;margin-top:10px;min-height:16px}",
         "</style></head><body><div class=\"card\">",
         "<h3 style=\"margin-top:0\">First-Run Password Rotation Required</h3>",
-        "<p style=\"font-size:12px;color:#94a3b8\">Minimum 12 characters. All previous sessions will be revoked.</p>",
-        "<label>Current Bootstrap Password</label><input id=\"op\" type=\"password\"/>",
-        "<label>New Strong Password</label><input id=\"np\" type=\"password\"/>",
-        "<button onclick=\"doChange()\">Update Password &amp; Continue</button><div id=\"err\"></div></div>",
-        "<script>async function doChange(){var r=await fetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':sessionStorage.getItem('csrf')||''},body:JSON.stringify({old_password:op.value,new_password:np.value})});var d=await r.json();if(d.ok){location.href='/';}else{err.textContent='Error: '+(d.error||r.status);}}</script>",
+        "<p style=\"font-size:12px;color:#94a3b8\">Minimum 8 characters, different from the bootstrap password. All previous sessions will be revoked.</p>",
+        "<label>Current Bootstrap Password</label><div class=\"pw-wrap\"><input id=\"op\" type=\"password\"/><button type=\"button\" class=\"eye\" onclick=\"togglePw('op',this)\" title=\"Show/Hide\">&#128065;</button></div>",
+        "<label>New Password (8+ chars)</label><div class=\"pw-wrap\"><input id=\"np\" type=\"password\"/><button type=\"button\" class=\"eye\" onclick=\"togglePw('np',this)\" title=\"Show/Hide\">&#128065;</button></div>",
+        "<button class=\"pri\" onclick=\"doChange()\">Update Password &amp; Continue</button><div id=\"err\"></div></div>",
+        "<script>function togglePw(id,b){var el=document.getElementById(id);el.type=el.type==='password'?'text':'password';b.style.color=el.type==='text'?'#22d3ee':'#94a3b8';}",
+        "async function doChange(){if(np.value.length<8){err.textContent='New password must be at least 8 characters.';return;}if(np.value===op.value){err.textContent='New password must differ from the bootstrap password.';return;}var r=await fetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':sessionStorage.getItem('csrf')||''},body:JSON.stringify({old_password:op.value,new_password:np.value})});var d=await r.json();if(d.ok){location.href='/';}else{err.textContent='Error: '+(d.error||r.status);}}</script>",
         "</body></html>"
     ).to_string()
 }

@@ -306,7 +306,7 @@ impl AuthEngine {
         if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
             return Err(AuthError::InvalidCsrf);
         }
-        if new_pw.len() < 12 || new_pw == old_pw {
+        if new_pw.len() < 8 || new_pw == old_pw {
             return Err(AuthError::WeakPassword);
         }
         let user = self.users.get_mut(&sess.username).ok_or(AuthError::Unauthorized)?;
@@ -353,7 +353,7 @@ impl AuthEngine {
         if self.users.contains_key(username) {
             return Err(AuthError::UserExists);
         }
-        if temp_password.len() < 12 {
+        if temp_password.len() < 8 {
             return Err(AuthError::WeakPassword);
         }
         let salt = random_bytes_16();

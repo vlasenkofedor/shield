@@ -242,14 +242,20 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Matched rule IDs & MITRE ATT&CK tags** (`rules=[SIG-REV@0x0]`, `T1059.004`)
 - **Enforcement result** (`AlertOnly` or `QUARANTINED -> /quarantine/...`)
 
-#### Multi-Host Zero-Trust Hub (`hub` + `enroll`)
-Starts the authenticated multi-host collector with **First-Run Forced Password Rotation** (`PBKDF2-HMAC-SHA256` 600,000 iterations, `HttpOnly; SameSite=Strict` cookies, CSRF protection, RBAC, and `Ed25519 + PQ-WOTS+` node pinning):
+#### Multi-Host Zero-Trust Hub (`hub` + `enroll`) & First-Run Default Credentials
+- **Default Username:** `admin`
+- **Default Password (Zero Hardcoded Secrets):** On first start (`shield-cli hub` or `shield-cli watch --auth`), SHIELD-Prime generates a **one-time 20-character random bootstrap password** from `/dev/urandom` and prints it once to stdout:
+  ```text
+  [HUB BOOTSTRAP] One-time admin password (must be changed on first login): <20-char-random-password>
+  ```
+- **Forced Rotation:** Logging in at `/login` immediately redirects to `/change-password` where you must set a new password (`>= 8` characters, different from the bootstrap password) before any dashboard, WebSocket, or API route becomes accessible.
+
 ```bash
-# 1. Start the Hub (prints a one-time 20-char bootstrap password for 'admin')
+# 1. Start the Hub (prints the one-time 20-char bootstrap password for 'admin')
 ./target/release/shield-cli hub --bind 127.0.0.1:8787 ./hub_data
 
 # 2. Log in at http://127.0.0.1:8787/login -> forced redirect to /change-password
-# 3. Generate a one-time invite token via POST /api/nodes/invite (Admin only)
+# 3. Open the "Connect Nodes & Fleet" tab (or POST /api/nodes/invite) to create a one-time invite token
 # 4. Enroll a remote machine (generates Ed25519 + PQ-WOTS+ keys locally):
 ./target/release/shield-cli enroll --hub 10.0.1.10:8787 --token <ONE_TIME_INVITE> --tag prod-db-01 ./node_keys
 ```
