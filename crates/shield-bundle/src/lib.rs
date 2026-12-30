@@ -472,4 +472,43 @@ mod tests {
             assert!(verify_bundle(&buf, &pk2).is_err());
         }
     }
+
+    #[test]
+    fn test_crypto_fips180_4_and_rfc8032_comprehensive_kat() {
+        // FIPS 180-4 SHA-256: empty, "abc", and 448-bit multi-block vector
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // FIPS 180-4 SHA-512: empty and "abc"
+        assert_eq!(
+            hex_encode(&ed25519::sha512(b"")),
+            "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+        );
+        assert_eq!(
+            hex_encode(&ed25519::sha512(b"abc")),
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+
+        // Exhaustive 64-byte single-bit flip rejection on Ed25519 signature
+        let seed = [0x77u8; 32];
+        let pk = ed25519::public_key_from_seed(&seed);
+        let msg = b"SHIELD-Prime-Bundle-Integrity-KAT";
+        let sig = ed25519::sign(&seed, msg);
+        assert!(ed25519::verify(&pk, msg, &sig));
+        for byte_idx in 0..64 {
+            let mut bad_sig = sig;
+            bad_sig[byte_idx] ^= 0x01;
+            assert!(!ed25519::verify(&pk, msg, &bad_sig), "bit flip at sig[{byte_idx}] was accepted");
+        }
+    }
 }

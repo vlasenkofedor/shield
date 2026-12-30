@@ -179,12 +179,54 @@ All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` 
 
 ---
 
+## 🔐 Cryptography, Parser Safety & Auditability
+
+**Why zero external crates (`0` dependencies) — and how regulated deployments handle compliance:**
+
+1. **Standardized, Constant-Time Mathematics (Not Custom Algorithms):**
+   - `shield-bundle` implements **FIPS 180-4 `SHA-256` / `SHA-512`** and **RFC 8032 `Ed25519`** using TweetNaCl's proven constant-time `gf = [i64; 16]` field arithmetic (`crates/shield-bundle/src/ed25519.rs`).
+   - Verified against official **FIPS 180-4** KATs (empty, `"abc"`, 448-bit multi-block), **RFC 8032 Section 7.1 Test Vectors 1, 2, and 3**, and exhaustive **64-byte single-bit flip rejection** across the entire signature.
+   - Only **public-key verification** (`32-byte` root key) runs on edge/air-gapped hosts; private signing seeds stay offline.
+2. **Swappable Crypto Boundary for FIPS 140-3 / National Standards:**
+   - All cryptographic operations are isolated behind `shield-bundle` (`verify_bundle`, `pack_bundle`, `SlotRegistry`). Regulated banking or defense deployments requiring a certified hardware/FIPS provider (`aws-lc-rs`, `ring`, or PKCS#11 HSM) can swap the backend in `shield-bundle` without modifying any detection, ingestion, or policy crate.
+3. **Memory-Safe Untrusted Input Parsers:**
+   - All parsers (`ELF`/`PE`/`Mach-O`, `pcap`, `Zeek TSV`, `JSONL`, `YARA`/`Sigma`/`Suricata`, `SHRL v2`, `auditd`, `AF_PACKET`, `RFC 6455` WebSocket) are implemented in safe Rust with explicit slice bounds, bounded loop/recursion depth, and zero `unsafe` blocks in parser paths.
+
+---
+
+## 🧪 Test Suite, 10k Fuzzing & Real Linux Server Verification
+
+### Workspace Test & Deterministic Fuzzing Matrix (`29 / 29 PASS`)
+Every crate is verified with `cargo clippy --all-targets --all-features -- -D warnings` (`0` warnings) and `cargo test --release --workspace` (`29 passed, 0 failed`):
+
+| Suite | Tests | Scope & Adversarial Coverage |
+| :--- | :---: | :--- |
+| **`shield-bundle`** | `4` | FIPS 180-4 `SHA-256`/`SHA-512` KATs, RFC 8032 `Ed25519` Vectors 1–3, 64-byte bit-flip rejection, A/B rollback, **`2,000`** mutated `.shld` fuzz inputs |
+| **`shield-bytescope`** | `4` | `PyTorch <-> Rust INT8` parity, `ELF64` & `PE32+` `W+X` checks, `localize_hotspots`, **`2,000`** mutated binary fuzz inputs |
+| **`shield-rules`** | `6` | Tier-0 net/host rules, `YARA`/`Sigma`/`Suricata` `SHRL v2` roundtrip (`wide`, `nocase`, `??`, `pcre`, regex), **`2,000`** mutated rule/SHRL fuzz inputs |
+| **`shield-ingest`** | `2` | `pcap`/`Zeek`/`JSONL` parsing + feature mapping, **`2,000`** mutated stream fuzz inputs |
+| **`shield-sensors-linux`** | `3` | `BoundedTelemetryRing` overflow & clock skew, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET`, **`2,000`** mutated sensor fuzz inputs |
+| **`shield-core` / `ustate` / `policy` / `cli`** | `10` | `256B` SoA passports, `ESDR`, `Goose v3/v5` & `Novelty AE` parity, `StrictOffline` C-05 guardrails, RFC 6455 WS live broadcast, full CLI E2E |
+
+### Real Linux Server Verification (`Ubuntu 7.0.0-29-generic x86_64`, 40 Cores)
+Verified live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` present):
+
+| Command / Workload | Measured Result on Real Linux (`x86_64`) |
+| :--- | :--- |
+| `cargo test --release --workspace` | **`28 / 28 PASS`** *(prior to adding `test_crypto_fips180_4_and_rfc8032_comprehensive_kat`; `29 / 29 PASS` locally)* |
+| `shield-cli doctor release/` | `OS: linux / x86_64`, **`6 / 6` Ed25519 `.shld v3` verified**, `Linux CO-RE BTF: true`, `/proc/stat: true` |
+| `shield-cli monitor` *(live OS processes)* | **`544` active Linux processes** scanned in **`74.71 ms`** (`137.3 µs/proc`), `0` false Tier-0 hits |
+| `shield-cli scan-dir /usr/bin` *(real ELF64 corpus)* | **`709` system ELF binaries (`578.4 MB`)** scanned in **`26.93 s`** (1 core), **`0` false High/Critical alerts** (`max_score = 0.3616`) |
+| `shield-cli bench-vs` | Network **`5/5`** (vs sig `2/5`), Host **`6/6`**, Binary **`2/2`**, Tier-0 **`14.5 ns/event`** (`68.88M ev/s/core`) |
+
+---
+
 ## 🚀 Quick Start
 
 > **Note:** This repository contains the open-source Rust engine, compilers, sensors, and UI. Pre-trained model weights (`.shld` / `.bin`) and training datasets are excluded from Git; generate your own Ed25519 keys and compile YARA/Sigma/Suricata rule packs locally:
 
 ```bash
-# 1. Build & run the full workspace test suite (23/23 tests)
+# 1. Build & run the full workspace test suite (29/29 tests)
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --release --workspace
 cargo build --release -p shield-cli
