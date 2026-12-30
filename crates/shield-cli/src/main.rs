@@ -10,6 +10,8 @@ use std::fs;
 use std::process;
 use std::time::Instant;
 
+use shield_auth::pq_wots::WotsKeypair;
+use shield_auth::{AuthEngine, DEFAULT_PBKDF2_ITERS};
 use shield_bundle::{ed25519, hex_encode, pack_bundle, sha256, verify_bundle, SlotRegistry, SUPPORTED_SCHEMA};
 use shield_bytescope::{inspect_structure, localize_hotspots, BinaryFormat, ByteScopeEngine};
 use shield_core::{EntityKind, EntityStore, EsdrRouter, RouteDecision, XorSieve};
@@ -1671,15 +1673,21 @@ fn cmd_hub(args: &[String]) {
         eprintln!("Usage: shield-cli hub [--bind 0.0.0.0:8787] [--cycles N] [--interval-ms MS] <out_dir>");
         process::exit(2);
     }
-    let bind_addr = opt_bind.as_deref().unwrap_or("0.0.0.0:8787");
+    let bind_addr = opt_bind.as_deref().unwrap_or("127.0.0.1:8787");
     let max_cycles: usize = opt_cycles.and_then(|s| s.parse().ok()).unwrap_or(0);
     let interval_ms: u64 = opt_interval.and_then(|s| s.parse().ok()).unwrap_or(1000);
     let out_dir = std::path::Path::new(&rest[0]);
     fs::create_dir_all(out_dir).expect("create hub out_dir");
 
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (auth, boot_pw) = AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now);
     let init_html = render_offline_dashboard_html_with_fleet("SHIELD-Prime Multi-Host Hub", &[], "genesis", &[]);
-    let srv = ws_server::OfflineWsServer::start(bind_addr, init_html).expect("bind hub server");
-    println!("[HUB] Multi-host collector listening on http://{}/ (ingest: POST /api/ingest, metrics: GET /metrics)", srv.local_addr());
+    let srv = ws_server::OfflineWsServer::start_secured(bind_addr, init_html, auth).expect("bind hub server");
+    println!("[HUB] Zero-Trust Multi-host collector listening on http://{}/ (login: /login, ingest: POST /api/ingest, metrics: GET /metrics)", srv.local_addr());
+    println!("[HUB BOOTSTRAP] One-time admin password (must be changed on first login): {boot_pw}");
 
     let mut fleet_map: std::collections::BTreeMap<String, MetricsSnapshot> = std::collections::BTreeMap::new();
     let mut raw_ingested = String::new();
@@ -1822,10 +1830,63 @@ fn cmd_triage(args: &[String]) {
     }
 }
 
+fn cmd_enroll(args: &[String]) {
+    use std::io::{Read, Write};
+    let (opt_hub, rest) = strip_named_flag(args, "--hub");
+    let (opt_tok, rest) = strip_named_flag(&rest, "--token");
+    let (opt_tag, rest) = strip_named_flag(&rest, "--tag");
+    if rest.len() != 1 || opt_hub.is_none() || opt_tok.is_none() {
+        eprintln!("Usage: shield-cli enroll --hub <host:port> --token <invite_token> [--tag env] <node_dir>");
+        process::exit(2);
+    }
+    let hub = opt_hub.unwrap();
+    let token = opt_tok.unwrap();
+    let tag = opt_tag.as_deref().unwrap_or("node");
+    let node_dir = std::path::Path::new(&rest[0]);
+    fs::create_dir_all(node_dir).expect("create node_dir");
+
+    let mut ed_seed = [0u8; 32];
+    let mut pq_seed = [0u8; 32];
+    let mut pq_pub_seed = [0u8; 32];
+    let mut urand = fs::File::open("/dev/urandom").expect("open /dev/urandom");
+    urand.read_exact(&mut ed_seed).expect("read ed_seed");
+    urand.read_exact(&mut pq_seed).expect("read pq_seed");
+    urand.read_exact(&mut pq_pub_seed).expect("read pq_pub_seed");
+
+    let ed_pk = ed25519::public_key_from_seed(&ed_seed);
+    let wots = WotsKeypair::from_seed(pq_seed, pq_pub_seed);
+    let identity = NodeIdentity::detect(tag, false);
+
+    fs::write(node_dir.join("node.ed25519.seed"), format!("{}\n", hex_encode(&ed_seed))).expect("write node seed");
+    fs::write(node_dir.join("node.pq_wots.root"), format!("{}\n", hex_encode(&wots.pub_root))).expect("write pq root");
+
+    let body = format!(
+        "{{\"invite_token\":\"{}\",\"host_id\":\"{}\",\"hostname\":\"{}\",\"ed25519_pub\":\"{}\",\"pq_pub_root\":\"{}\",\"pq_pub_seed\":\"{}\"}}",
+        token,
+        identity.host_id,
+        identity.hostname,
+        hex_encode(&ed_pk),
+        hex_encode(&wots.pub_root),
+        hex_encode(&wots.pub_seed)
+    );
+    let clean = hub.strip_prefix("http://").unwrap_or(&hub);
+    let host_port = clean.split('/').next().unwrap_or(clean);
+    let mut stream = std::net::TcpStream::connect(host_port).expect("connect to hub");
+    let req = format!(
+        "POST /api/enroll HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).expect("send enroll");
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).expect("read enroll response");
+    println!("[ENROLL] hub={host_port} host_id={} response={}", identity.host_id, resp.lines().last().unwrap_or(""));
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: shield-cli <keygen|pack|verify|doctor|watch|hub|triage|compile-rules|merge-rules|scan-rules|replay-audit|soak|infer|scan|scan-dir|replay-stream|monitor|bench-vs> ...");
+        eprintln!("Usage: shield-cli <keygen|pack|verify|doctor|watch|hub|enroll|triage|compile-rules|merge-rules|scan-rules|replay-audit|soak|infer|scan|scan-dir|replay-stream|monitor|bench-vs> ...");
         process::exit(2);
     }
     match args[1].as_str() {
@@ -1835,6 +1896,7 @@ fn main() {
         "doctor" => cmd_doctor(&args[2..]),
         "watch" => cmd_watch(&args[2..]),
         "hub" => cmd_hub(&args[2..]),
+        "enroll" => cmd_enroll(&args[2..]),
         "triage" => cmd_triage(&args[2..]),
         "compile-rules" => cmd_compile_rules(&args[2..]),
         "merge-rules" => cmd_merge_rules(&args[2..]),

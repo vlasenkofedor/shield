@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "shield-auth"
+version = "0.1.0"
+dependencies = [
+ "shield-bundle",
+]
+
+[[package]]
 name = "shield-bundle"
 version = "0.1.0"
 
@@ -14,6 +21,7 @@ version = "0.1.0"
 name = "shield-cli"
 version = "0.1.0"
 dependencies = [
+ "shield-auth",
  "shield-bundle",
  "shield-bytescope",
  "shield-core",

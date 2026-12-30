@@ -12,4 +12,5 @@ shield-sensors-linux = { path = "../shield-sensors-linux" }
 shield-ustate = { path = "../shield-ustate" }
 shield-bytescope = { path = "../shield-bytescope" }
 shield-bundle = { path = "../shield-bundle" }
+shield-auth = { path = "../shield-auth" }
 shield-policy = { path = "../shield-policy" }
