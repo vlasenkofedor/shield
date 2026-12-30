@@ -422,4 +422,54 @@ mod tests {
         bundle[sig_byte_idx] ^= 0x01;
         assert_eq!(verify_bundle(&bundle, &pk).unwrap_err(), BundleError::InvalidSignature);
     }
+
+    #[test]
+    fn test_rfc8032_vectors_2_3_and_fuzz_verify_2000() {
+        // RFC 8032 Section 7.1 Test Vector 2 (1-byte message: 0x72)
+        let seed2: [u8; 32] = [
+            0x4c, 0xcd, 0x08, 0x9b, 0x28, 0xff, 0x96, 0xda, 0x9d, 0xb6, 0xc3, 0x46, 0xec, 0x11, 0x4e, 0x0f,
+            0x5b, 0x8a, 0x31, 0x9f, 0x35, 0xab, 0xa6, 0x24, 0xda, 0x8c, 0xf6, 0xed, 0x4f, 0xb8, 0xa6, 0xfb,
+        ];
+        let pk2 = ed25519::public_key_from_seed(&seed2);
+        assert_eq!(
+            hex_encode(&pk2),
+            "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+        );
+        let sig2 = ed25519::sign(&seed2, &[0x72]);
+        assert_eq!(
+            hex_encode(&sig2),
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        );
+        assert!(ed25519::verify(&pk2, &[0x72], &sig2));
+
+        // RFC 8032 Section 7.1 Test Vector 3 (2-byte message: 0xaf82)
+        let seed3: [u8; 32] = [
+            0xc5, 0xaa, 0x8d, 0xf4, 0x3f, 0x9f, 0x83, 0x7b, 0xed, 0xb7, 0x44, 0x2f, 0x31, 0xdc, 0xb7, 0xb1,
+            0x66, 0xd3, 0x85, 0x35, 0x07, 0x6f, 0x09, 0x4b, 0x85, 0xce, 0x3a, 0x2e, 0x0b, 0x44, 0x58, 0xf7,
+        ];
+        let pk3 = ed25519::public_key_from_seed(&seed3);
+        assert_eq!(
+            hex_encode(&pk3),
+            "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"
+        );
+        let sig3 = ed25519::sign(&seed3, &[0xaf, 0x82]);
+        assert!(ed25519::verify(&pk3, &[0xaf, 0x82], &sig3));
+
+        // Fuzz verify_bundle with 2000 mutated buffers (must never panic)
+        let base = pack_bundle(SUPPORTED_SCHEMA, "fuzz_m", b"fuzz_payload", &seed2);
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        for i in 0..2000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let mut buf = base.clone();
+            if i % 3 == 0 {
+                buf.truncate((rng as usize) % buf.len());
+            } else {
+                let idx = (rng as usize) % buf.len();
+                buf[idx] ^= (rng >> 8) as u8 | 1;
+            }
+            assert!(verify_bundle(&buf, &pk2).is_err());
+        }
+    }
 }

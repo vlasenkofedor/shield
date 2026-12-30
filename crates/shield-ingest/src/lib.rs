@@ -465,4 +465,26 @@ mod tests {
         assert_eq!(jflows.len(), 1);
         assert_eq!(jflows[0].in_pkts, 6);
     }
+
+    #[test]
+    fn test_fuzz_pcap_zeek_and_jsonl_2000() {
+        let mut rng: u64 = 0xfeed_face_cafe_babe;
+        for _ in 0..2000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng as usize) % 256;
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let _ = parse_pcap(&raw);
+            let s = String::from_utf8_lossy(&raw);
+            let _ = parse_zeek_tsv(&s);
+            let _ = parse_jsonl(&s);
+        }
+    }
 }

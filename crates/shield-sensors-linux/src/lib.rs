@@ -303,4 +303,26 @@ mod tests {
         assert!(decode_af_packet_frame(&[0u8; 10], 1).is_none());
         assert!(parse_proc_stat("malformed line").is_none());
     }
+
+    #[test]
+    fn test_fuzz_linux_sensors_2000() {
+        let mut rng: u64 = 0xabcd_ef01_2345_6789;
+        for i in 0..2000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng as usize) % 160;
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let _ = decode_af_packet_frame(&raw, i as u64);
+            let s = String::from_utf8_lossy(&raw);
+            let _ = parse_audit_syscall_line(&s);
+            let _ = parse_proc_stat(&s);
+        }
+    }
 }

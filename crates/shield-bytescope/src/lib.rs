@@ -695,4 +695,29 @@ mod tests {
         assert!(localize_hotspots(&[0u8; 32], 512, 256, 3).is_empty());
         assert!(localize_hotspots(&[0u8; 1024], 512, 256, 3).is_empty());
     }
+
+    #[test]
+    fn test_fuzz_binary_parsers_and_hotspots_2000() {
+        let mut rng: u64 = 0x1234_5678_9abc_def0;
+        let headers: [&[u8]; 4] = [b"\x7fELF\x02", b"\x7fELF\x01", b"MZ", b"\xcf\xfa\xed\xfe"];
+        for i in 0..2000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng as usize) % 600;
+            let mut buf = vec![0u8; len];
+            let hdr = headers[i % headers.len()];
+            let cp = hdr.len().min(len);
+            buf[..cp].copy_from_slice(&hdr[..cp]);
+            for b in buf.iter_mut().skip(cp) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let _ = inspect_structure(&buf);
+            let _ = extract_binary_features(&buf);
+            let _ = localize_hotspots(&buf, 256, 128, 3);
+        }
+    }
 }

