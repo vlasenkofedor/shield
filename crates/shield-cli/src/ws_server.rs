@@ -1,11 +1,13 @@
-//! Zero-dependency local HTTP + RFC 6455 WebSocket server for offline air-gapped dashboards.
+//! Zero-dependency local HTTP + RFC 6455 WebSocket server for offline air-gapped dashboards,
+//! Prometheus `/metrics`, brand `/logo.png`, and multi-host `/api/ingest`.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/brand/shield_prime_logo.png");
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
 #[must_use]
@@ -36,15 +38,18 @@ pub fn encode_ws_text_frame(payload: &str) -> Vec<u8> {
     frame
 }
 
-/// Local loopback HTTP + WebSocket broadcaster (`127.0.0.1`).
+/// Local loopback / LAN HTTP + WebSocket broadcaster.
 pub struct OfflineWsServer {
     addr: SocketAddr,
     clients: Arc<Mutex<Vec<TcpStream>>>,
     latest_html: Arc<Mutex<String>>,
+    latest_metrics: Arc<Mutex<String>>,
+    latest_state: Arc<Mutex<String>>,
+    ingested_queue: Arc<Mutex<Vec<String>>>,
 }
 
 impl OfflineWsServer {
-    /// Starts listening on `bind_addr` (e.g. `127.0.0.1:8787` or `127.0.0.1:0`).
+    /// Starts listening on `bind_addr` (e.g. `127.0.0.1:8787` or `0.0.0.0:8787`).
     ///
     /// # Errors
     /// Returns an `std::io::Error` if binding fails.
@@ -53,14 +58,24 @@ impl OfflineWsServer {
         let addr = listener.local_addr()?;
         let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
         let latest_html = Arc::new(Mutex::new(initial_html));
-        let clients_bg = Arc::clone(&clients);
-        let html_bg = Arc::clone(&latest_html);
+        let latest_metrics = Arc::new(Mutex::new(String::from("# SHIELD-Prime metrics initializing\n")));
+        let latest_state = Arc::new(Mutex::new(String::from("{\"status\":\"initializing\"}")));
+        let ingested_queue: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let c_bg = Arc::clone(&clients);
+        let h_bg = Arc::clone(&latest_html);
+        let m_bg = Arc::clone(&latest_metrics);
+        let s_bg = Arc::clone(&latest_state);
+        let q_bg = Arc::clone(&ingested_queue);
 
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let c_ref = Arc::clone(&clients_bg);
-                let h_ref = Arc::clone(&html_bg);
-                thread::spawn(move || handle_connection(stream, &c_ref, &h_ref));
+                let c_ref = Arc::clone(&c_bg);
+                let h_ref = Arc::clone(&h_bg);
+                let m_ref = Arc::clone(&m_bg);
+                let s_ref = Arc::clone(&s_bg);
+                let q_ref = Arc::clone(&q_bg);
+                thread::spawn(move || handle_connection(stream, &c_ref, &h_ref, &m_ref, &s_ref, &q_ref));
             }
         });
 
@@ -68,6 +83,9 @@ impl OfflineWsServer {
             addr,
             clients,
             latest_html,
+            latest_metrics,
+            latest_state,
+            ingested_queue,
         })
     }
 
@@ -84,6 +102,30 @@ impl OfflineWsServer {
         }
     }
 
+    /// Updates the cached Prometheus `/metrics` exposition text.
+    pub fn set_metrics(&self, prom: String) {
+        if let Ok(mut guard) = self.latest_metrics.lock() {
+            *guard = prom;
+        }
+    }
+
+    /// Updates the cached JSON state served at `GET /api/state`.
+    pub fn set_state_json(&self, state: String) {
+        if let Ok(mut guard) = self.latest_state.lock() {
+            *guard = state;
+        }
+    }
+
+    /// Drains any payloads pushed by remote agents via `POST /api/ingest`.
+    #[must_use]
+    pub fn drain_ingested(&self) -> Vec<String> {
+        if let Ok(mut guard) = self.ingested_queue.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Broadcasts a text payload (e.g. `ECS 8.11` JSON) to all connected WebSocket clients.
     pub fn broadcast(&self, text: &str) {
         let frame = encode_ws_text_frame(text);
@@ -97,6 +139,9 @@ fn handle_connection(
     mut stream: TcpStream,
     clients: &Arc<Mutex<Vec<TcpStream>>>,
     latest_html: &Arc<Mutex<String>>,
+    latest_metrics: &Arc<Mutex<String>>,
+    latest_state: &Arc<Mutex<String>>,
+    ingested_queue: &Arc<Mutex<Vec<String>>>,
 ) {
     let Ok(cloned) = stream.try_clone() else { return };
     let mut reader = BufReader::new(cloned);
@@ -106,6 +151,7 @@ fn handle_connection(
     }
 
     let mut ws_key = None;
+    let mut content_len: usize = 0;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
@@ -114,8 +160,27 @@ fn handle_connection(
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(v.trim().to_string());
+            } else if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().unwrap_or(0).min(1_048_576);
             }
         }
+    }
+
+    if request_line.starts_with("POST /api/ingest") {
+        let mut body_buf = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body_buf).is_ok() {
+            if let Ok(text) = String::from_utf8(body_buf) {
+                if let Ok(mut q) = ingested_queue.lock() {
+                    if q.len() < 4096 {
+                        q.push(text);
+                    }
+                }
+            }
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
     }
 
     if request_line.starts_with("GET /ws") {
@@ -130,6 +195,41 @@ fn handle_connection(
                 }
             }
         }
+        return;
+    }
+
+    if request_line.starts_with("GET /logo.png") {
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
+            LOGO_PNG.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(LOGO_PNG);
+        let _ = stream.flush();
+        return;
+    }
+
+    if request_line.starts_with("GET /metrics") {
+        let body = latest_metrics.lock().map(|g| g.clone()).unwrap_or_default();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        return;
+    }
+
+    if request_line.starts_with("GET /api/state") {
+        let body = latest_state.lock().map(|g| g.clone()).unwrap_or_else(|_| "{}".to_string());
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
         return;
     }
 
@@ -224,11 +324,9 @@ fn base64_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     #[test]
     fn test_rfc6455_accept_vector_and_live_ws_broadcast() {
-        // RFC 6455 Section 1.3 official test vector
         assert_eq!(
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
@@ -248,7 +346,6 @@ mod tests {
         assert!(hdr.contains("101 Switching Protocols"));
         assert!(hdr.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 
-        // Broadcast a live alert frame
         thread::sleep(std::time::Duration::from_millis(20));
         srv.broadcast("{\"alert\":\"ok\"}");
 

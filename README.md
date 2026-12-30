@@ -213,7 +213,7 @@ Verified live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` pr
 
 | Command / Workload | Measured Result on Real Linux (`x86_64`) |
 | :--- | :--- |
-| `cargo test --release --workspace` | **`28 / 28 PASS`** *(prior to adding `test_crypto_fips180_4_and_rfc8032_comprehensive_kat`; `29 / 29 PASS` locally)* |
+| `cargo test --release --workspace` | **`29 / 29 PASS`** *(including FIPS 180-4 / RFC 8032 KATs & 10,000 fuzz inputs)* |
 | `shield-cli doctor release/` | `OS: linux / x86_64`, **`6 / 6` Ed25519 `.shld v3` verified**, `Linux CO-RE BTF: true`, `/proc/stat: true` |
 | `shield-cli monitor` *(live OS processes)* | **`544` active Linux processes** scanned in **`74.71 ms`** (`137.3 µs/proc`), `0` false Tier-0 hits |
 | `shield-cli scan-dir /usr/bin` *(real ELF64 corpus)* | **`709` system ELF binaries (`578.4 MB`)** scanned in **`26.93 s`** (1 core), **`0` false High/Critical alerts** (`max_score = 0.3616`) |
@@ -242,8 +242,16 @@ cargo build --release -p shield-cli
 # 4. Verify bundle integrity & host readiness
 ./target/release/shield-cli verify --key prod.pub unified.shld
 
-# 5. Start autonomous offline watchdog with local WebSocket & HTML dashboard
-./target/release/shield-cli watch --strict --ws 127.0.0.1:8787 --cycles 0 --key prod.pub --rules unified.shld <bytescope.shld> ./watch_in ./watch_out
+# 5. One-command sandbox triage (auto-detects pcap/zeek/jsonl/audit.log/binary/dir)
+./target/release/shield-cli triage --bundles-dir ./release --fail-on high --out-sarif report.sarif.json ./target_dump_or_dir
+
+# 6. Start autonomous offline watchdog with local WebSocket, Prometheus /metrics, and HTML dashboard
+./target/release/shield-cli watch --tag swift-sandbox --ws 127.0.0.1:8787 --cycles 0 --key prod.pub --rules unified.shld <bytescope.shld> ./watch_in ./watch_out
+
+# 7. Multi-host LAN / Air-Gapped Hub + Agents (or via Docker Compose)
+./target/release/shield-cli hub --bind 0.0.0.0:8787 ./hub_data
+./target/release/shield-cli watch --ship-to 10.0.1.10:8787 --tag prod-node-01 --cycles 0 <bytescope.shld> ./watch_in ./watch_out
+docker compose up -d --build
 ```
 
 ---

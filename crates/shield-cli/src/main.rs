@@ -14,7 +14,10 @@ use shield_bundle::{ed25519, hex_encode, pack_bundle, sha256, verify_bundle, Slo
 use shield_bytescope::{inspect_structure, localize_hotspots, BinaryFormat, ByteScopeEngine};
 use shield_core::{EntityKind, EntityStore, EsdrRouter, RouteDecision, XorSieve};
 use shield_ingest::{parse_jsonl, parse_pcap, parse_zeek_tsv, ParsedFlow};
-use shield_policy::{render_offline_dashboard_html, EvidenceBundle, PolicyAction, PolicyEngine, Severity};
+use shield_policy::{
+    render_offline_dashboard_html_with_fleet, Allowlist, EvidenceBundle, MetricsSnapshot,
+    NodeIdentity, PolicyAction, PolicyEngine, Severity,
+};
 use shield_rules::compiler::RulePack;
 use shield_rules::{
     tcp_flags, HostEventObservation, HostOp, NetworkFlowObservation, Tier0RuleEngine,
@@ -1406,15 +1409,39 @@ fn has_flag(args: &[String], flag: &str) -> (bool, Vec<String>) {
     (found, rest)
 }
 
+fn load_allowlist(path: Option<&str>) -> Allowlist {
+    path.and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| Allowlist::parse(&s))
+        .unwrap_or_default()
+}
+
+fn post_json_to_hub(addr: &str, json_body: &str) {
+    use std::io::Write;
+    let clean = addr.strip_prefix("http://").unwrap_or(addr);
+    let host_port = clean.split('/').next().unwrap_or(clean);
+    if let Ok(mut stream) = std::net::TcpStream::connect(host_port) {
+        let req = format!(
+            "POST /api/ingest HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        let _ = stream.write_all(req.as_bytes());
+        let _ = stream.flush();
+    }
+}
+
 fn cmd_watch(args: &[String]) {
     let (opt_pk, rest) = strip_key_flag(args);
     let (opt_rules, rest) = strip_named_flag(&rest, "--rules");
     let (opt_ws, rest) = strip_named_flag(&rest, "--ws");
     let (opt_cycles, rest) = strip_named_flag(&rest, "--cycles");
     let (opt_interval, rest) = strip_named_flag(&rest, "--interval-ms");
+    let (opt_tag, rest) = strip_named_flag(&rest, "--tag");
+    let (opt_allow, rest) = strip_named_flag(&rest, "--allowlist");
+    let (opt_ship, rest) = strip_named_flag(&rest, "--ship-to");
     let (strict, rest) = has_flag(&rest, "--strict");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch [--strict] [--ws 127.0.0.1:8787] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch [--strict] [--ws 127.0.0.1:8787] [--ship-to host:port] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
         process::exit(2);
     }
     let pk = opt_pk.unwrap_or_else(dev_public_key);
@@ -1423,14 +1450,17 @@ fn cmd_watch(args: &[String]) {
     let ext_rules = opt_rules.as_deref().map(|p| load_rule_pack(p, &pk));
     let max_cycles: usize = opt_cycles.and_then(|s| s.parse().ok()).unwrap_or(1);
     let interval_ms: u64 = opt_interval.and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let env_tag = opt_tag.as_deref().unwrap_or("sandbox");
+    let identity = NodeIdentity::detect(env_tag, strict);
+    let mut allowlist = load_allowlist(opt_allow.as_deref());
 
     let out_dir = std::path::Path::new(&rest[2]);
     fs::create_dir_all(out_dir).expect("create out_dir");
 
     let ws_srv = opt_ws.as_deref().map(|addr| {
-        let init = render_offline_dashboard_html("SHIELD-Prime Offline Watchdog", &[], "genesis");
+        let init = render_offline_dashboard_html_with_fleet("SHIELD-Prime Offline Watchdog", &[], "genesis", &[]);
         let s = ws_server::OfflineWsServer::start(addr, init).expect("bind WS server");
-        println!("[WATCH] Offline HTTP+WebSocket dashboard at http://{}/ (ws://{}/ws)", s.local_addr(), s.local_addr());
+        println!("[WATCH] Offline HTTP+WebSocket dashboard at http://{}/ (ws://{}/ws, metrics: /metrics)", s.local_addr(), s.local_addr());
         s
     });
 
@@ -1438,7 +1468,12 @@ fn cmd_watch(args: &[String]) {
     let mut prev_hash = [0u8; 32];
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ledger_lines = String::new();
+    let mut metrics_lines = String::new();
     let mut incidents: Vec<(EvidenceBundle, PolicyAction)> = Vec::new();
+    let mut rule_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut lat_samples: Vec<f64> = Vec::new();
+    let mut total_scanned = 0u64;
+    let start_all = Instant::now();
     let mut cycle = 0usize;
 
     loop {
@@ -1454,7 +1489,9 @@ fn cmd_watch(args: &[String]) {
                 if !seen_files.insert(key.clone()) {
                     continue;
                 }
+                let t_ev = Instant::now();
                 let Ok(bytes) = fs::read(&p) else { continue };
+                total_scanned += 1;
                 let struct_rep = inspect_structure(&bytes);
                 let mut yhits = Vec::new();
                 if let Some(ref pack) = ext_rules {
@@ -1466,6 +1503,10 @@ fn cmd_watch(args: &[String]) {
                     }
                     pack.scan_payload(&bytes, &mut yhits);
                 }
+                yhits.retain(|h| {
+                    *rule_counts.entry(h.rule_id.clone()).or_insert(0) += 1;
+                    !allowlist.check_rule(&h.rule_id)
+                });
                 let (score, entropy) = if matches!(struct_rep.format, BinaryFormat::Unknown) {
                     (0.0, 0.0)
                 } else {
@@ -1476,6 +1517,8 @@ fn cmd_watch(args: &[String]) {
                 } else {
                     Vec::new()
                 };
+                lat_samples.push(t_ev.elapsed().as_secs_f64() * 1_000_000.0);
+
                 let sev = if score > 0.90 || struct_rep.writable_executable_segment || yhits.iter().any(|h| h.severity >= 4) {
                     Severity::Critical
                 } else if score > 0.75 || !yhits.is_empty() {
@@ -1492,7 +1535,7 @@ fn cmd_watch(args: &[String]) {
                     }
                 }
                 let bundle = EvidenceBundle {
-                    incident_id: format!("SHLD-WATCH-{}", incidents.len() + 1),
+                    incident_id: format!("SHLD-{}-{}", identity.host_id, incidents.len() + 1),
                     model_version: verified.header().model_name.clone(),
                     schema_version: verified.header().schema.clone(),
                     severity: sev,
@@ -1506,7 +1549,9 @@ fn cmd_watch(args: &[String]) {
                     event_ids: vec![key],
                     artifact_offset: hotspots.first().map(|h| h.offset as u64),
                     summary: format!(
-                        "Watch scan {} ({:?}, {}B, yara/sigma/suricata={}, caps={})",
+                        "[{} | {}] {} ({:?}, {}B, ext_hits={}, caps={})",
+                        identity.hostname,
+                        identity.env_tag,
                         p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
                         struct_rep.format,
                         bytes.len(),
@@ -1521,7 +1566,8 @@ fn cmd_watch(args: &[String]) {
                 chain_in.extend_from_slice(ecs.as_bytes());
                 prev_hash = sha256(&chain_in);
                 ledger_lines.push_str(&format!(
-                    "{{\"chain_hash\":\"{}\",\"action\":\"{:?}\",\"ecs\":{}}}\n",
+                    "{{\"host_id\":\"{}\",\"chain_hash\":\"{}\",\"action\":\"{:?}\",\"ecs\":{}}}\n",
+                    identity.host_id,
                     hex_encode(&prev_hash),
                     action,
                     ecs
@@ -1529,17 +1575,55 @@ fn cmd_watch(args: &[String]) {
                 if let Some(ref srv) = ws_srv {
                     srv.broadcast(&ecs);
                 }
+                if let Some(ref hub_addr) = opt_ship {
+                    let msg = format!("{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}", identity.host_id, ecs);
+                    post_json_to_hub(hub_addr, &msg);
+                }
                 incidents.push((bundle, action));
             }
         }
 
+        let mut noisy: Vec<(String, u64)> = rule_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        noisy.sort_by_key(|a| std::cmp::Reverse(a.1));
+        noisy.truncate(5);
+
+        let elapsed_s = start_all.elapsed().as_secs_f64().max(0.001);
+        let mut snap = MetricsSnapshot {
+            host_id: identity.host_id.clone(),
+            hostname: identity.hostname.clone(),
+            env_tag: identity.env_tag.clone(),
+            events_processed: total_scanned,
+            events_per_sec: (total_scanned as f64) / elapsed_s,
+            suppressed_allowlist: allowlist.suppressed_count,
+            rss_mb: MetricsSnapshot::read_rss_mb(),
+            top_noisy_rules: noisy,
+            ..MetricsSnapshot::default()
+        };
+        snap.set_latencies_from_samples(&lat_samples);
+        metrics_lines.push_str(&snap.to_jsonl());
+        metrics_lines.push('\n');
+
+        if let Some(ref hub_addr) = opt_ship {
+            let msg = format!("{{\"kind\":\"metrics\",\"metrics\":{}}}", snap.to_jsonl());
+            post_json_to_hub(hub_addr, &msg);
+        }
+
         let refs: Vec<(&EvidenceBundle, PolicyAction)> = incidents.iter().map(|(b, a)| (b, *a)).collect();
         let tip_hex = hex_encode(&prev_hash);
-        let html = render_offline_dashboard_html("SHIELD-Prime Offline Watchdog", &refs, &tip_hex);
+        let fleet = [snap.clone()];
+        let html = render_offline_dashboard_html_with_fleet(
+            "SHIELD-Prime Offline Watchdog & Diagnostics",
+            &refs,
+            &tip_hex,
+            &fleet,
+        );
         fs::write(out_dir.join("dashboard.html"), &html).expect("write dashboard.html");
         fs::write(out_dir.join("incidents.chain.jsonl"), &ledger_lines).expect("write incidents.chain.jsonl");
+        fs::write(out_dir.join("telemetry.metrics.jsonl"), &metrics_lines).expect("write telemetry.metrics.jsonl");
         if let Some(ref srv) = ws_srv {
             srv.set_html(html);
+            srv.set_metrics(snap.to_prometheus());
+            srv.set_state_json(snap.to_jsonl());
         }
 
         if max_cycles > 0 && cycle >= max_cycles {
@@ -1548,18 +1632,180 @@ fn cmd_watch(args: &[String]) {
         std::thread::sleep(std::time::Duration::from_millis(interval_ms));
     }
     println!(
-        "[WATCH OK] cycles={} incidents={} chain_tip={} out={}",
+        "[WATCH OK] host={} ({}) cycles={} incidents={} suppressed={} chain_tip={} out={}",
+        identity.hostname,
+        identity.host_id,
         cycle,
         incidents.len(),
+        allowlist.suppressed_count,
         hex_encode(&prev_hash),
         out_dir.display()
     );
 }
 
+fn cmd_hub(args: &[String]) {
+    let (opt_bind, rest) = strip_named_flag(args, "--bind");
+    let (opt_cycles, rest) = strip_named_flag(&rest, "--cycles");
+    let (opt_interval, rest) = strip_named_flag(&rest, "--interval-ms");
+    if rest.len() != 1 {
+        eprintln!("Usage: shield-cli hub [--bind 0.0.0.0:8787] [--cycles N] [--interval-ms MS] <out_dir>");
+        process::exit(2);
+    }
+    let bind_addr = opt_bind.as_deref().unwrap_or("0.0.0.0:8787");
+    let max_cycles: usize = opt_cycles.and_then(|s| s.parse().ok()).unwrap_or(0);
+    let interval_ms: u64 = opt_interval.and_then(|s| s.parse().ok()).unwrap_or(1000);
+    let out_dir = std::path::Path::new(&rest[0]);
+    fs::create_dir_all(out_dir).expect("create hub out_dir");
+
+    let init_html = render_offline_dashboard_html_with_fleet("SHIELD-Prime Multi-Host Hub", &[], "genesis", &[]);
+    let srv = ws_server::OfflineWsServer::start(bind_addr, init_html).expect("bind hub server");
+    println!("[HUB] Multi-host collector listening on http://{}/ (ingest: POST /api/ingest, metrics: GET /metrics)", srv.local_addr());
+
+    let mut fleet_map: std::collections::BTreeMap<String, MetricsSnapshot> = std::collections::BTreeMap::new();
+    let mut raw_ingested = String::new();
+    let mut cycle = 0usize;
+    loop {
+        cycle += 1;
+        let items = srv.drain_ingested();
+        for item in &items {
+            raw_ingested.push_str(item);
+            raw_ingested.push('\n');
+            if item.contains("\"kind\":\"incident\"") {
+                if let Some(ecs_pos) = item.find("\"ecs\":") {
+                    let ecs_str = item[ecs_pos + 6..].trim_end_matches('}');
+                    srv.broadcast(ecs_str);
+                }
+            } else if item.contains("\"kind\":\"metrics\"") {
+                let hid = extract_json_str(item, "host_id").unwrap_or_else(|| "unknown".to_string());
+                let hname = extract_json_str(item, "hostname").unwrap_or_else(|| hid.clone());
+                let env_tag = extract_json_str(item, "env_tag").unwrap_or_else(|| "node".to_string());
+                let eps = extract_json_f64(item, "ev_per_sec").unwrap_or(0.0);
+                let p95 = extract_json_f64(item, "p95_us").unwrap_or(0.0);
+                let rss = extract_json_f64(item, "rss_mb").unwrap_or(0.0);
+                fleet_map.insert(
+                    hid.clone(),
+                    MetricsSnapshot {
+                        host_id: hid,
+                        hostname: hname,
+                        env_tag,
+                        events_per_sec: eps,
+                        p95_us: p95,
+                        rss_mb: rss,
+                        ..MetricsSnapshot::default()
+                    },
+                );
+            }
+        }
+        let fleet: Vec<MetricsSnapshot> = fleet_map.values().cloned().collect();
+        let prom: String = fleet.iter().map(MetricsSnapshot::to_prometheus).collect();
+        let html = render_offline_dashboard_html_with_fleet("SHIELD-Prime Multi-Host Hub", &[], "hub-live", &fleet);
+        fs::write(out_dir.join("dashboard.html"), &html).expect("write hub dashboard");
+        if !raw_ingested.is_empty() {
+            fs::write(out_dir.join("hub_ingest.jsonl"), &raw_ingested).expect("write hub_ingest.jsonl");
+        }
+        srv.set_html(html);
+        srv.set_metrics(prom);
+        if max_cycles > 0 && cycle >= max_cycles {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+    }
+    println!("[HUB OK] cycles={} hosts={}", cycle, fleet_map.len());
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json.find(&needle)? + needle.len();
+    let end = json[start..].find('"')?;
+    Some(json[start..start + end].to_string())
+}
+
+fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let num: String = json[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    num.parse::<f64>().ok()
+}
+
+fn cmd_triage(args: &[String]) {
+    let (opt_pk, rest) = strip_key_flag(args);
+    let (opt_bdir, rest) = strip_named_flag(&rest, "--bundles-dir");
+    let (opt_allow, rest) = strip_named_flag(&rest, "--allowlist");
+    let (opt_fail, rest) = strip_named_flag(&rest, "--fail-on");
+    let (opt_sarif, rest) = strip_named_flag(&rest, "--out-sarif");
+    if rest.len() != 1 {
+        eprintln!("Usage: shield-cli triage [--bundles-dir ./release] [--key <pub.hex>] [--allowlist allow.txt] [--fail-on medium|high|critical] [--out-sarif out.sarif.json] <pcap|zeek|jsonl|audit.log|binary|dir>");
+        process::exit(2);
+    }
+    let bdir = std::path::Path::new(opt_bdir.as_deref().unwrap_or("./release"));
+    let target = &rest[0];
+    let tpath = std::path::Path::new(target);
+    let sarif_out = opt_sarif.unwrap_or_else(|| "triage_report.sarif.json".to_string());
+    let _allow = load_allowlist(opt_allow.as_deref());
+    let _ = opt_pk;
+
+    if tpath.is_dir() {
+        let bs = bdir.join("bytescope_elf_ed25519.shld");
+        let sieve = bdir.join("binary30k_norm_sieve_ed25519.shld");
+        let mut sub_args = vec![
+            bs.to_string_lossy().into_owned(),
+            target.clone(),
+            sarif_out.clone(),
+        ];
+        if sieve.exists() {
+            sub_args.push(sieve.to_string_lossy().into_owned());
+        }
+        cmd_scan_dir(&sub_args);
+    } else if target.ends_with(".pcap") || target.ends_with(".tsv") || target.ends_with(".jsonl") {
+        let mode = if target.ends_with(".pcap") {
+            "pcap"
+        } else if target.ends_with(".tsv") {
+            "zeek"
+        } else {
+            "jsonl"
+        };
+        let goose = bdir.join("ustate_goose_v3_ed25519.shld");
+        let nov = bdir.join("benign_novelty_ed25519.shld");
+        cmd_replay_stream(&[
+            mode.to_string(),
+            target.clone(),
+            goose.to_string_lossy().into_owned(),
+            nov.to_string_lossy().into_owned(),
+            sarif_out.clone(),
+        ]);
+    } else if target.ends_with(".log") {
+        cmd_replay_audit(std::slice::from_ref(target));
+    } else {
+        let bs = bdir.join("bytescope_elf_ed25519.shld");
+        cmd_scan(&[
+            bs.to_string_lossy().into_owned(),
+            target.clone(),
+            sarif_out.clone(),
+        ]);
+    }
+
+    if let Some(level) = opt_fail {
+        if let Ok(sarif_text) = fs::read_to_string(&sarif_out) {
+            let triggered = match level.as_str() {
+                "medium" => sarif_text.contains("\"warning\"") || sarif_text.contains("\"error\""),
+                "high" | "critical" => sarif_text.contains("\"error\""),
+                _ => false,
+            };
+            if triggered {
+                eprintln!("[TRIAGE FAIL-ON] Threshold '{level}' exceeded in {sarif_out}");
+                process::exit(3);
+            }
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: shield-cli <keygen|pack|verify|doctor|watch|compile-rules|merge-rules|scan-rules|replay-audit|soak|infer|scan|scan-dir|replay-stream|monitor|bench-vs> ...");
+        eprintln!("Usage: shield-cli <keygen|pack|verify|doctor|watch|hub|triage|compile-rules|merge-rules|scan-rules|replay-audit|soak|infer|scan|scan-dir|replay-stream|monitor|bench-vs> ...");
         process::exit(2);
     }
     match args[1].as_str() {
@@ -1568,6 +1814,8 @@ fn main() {
         "verify" => cmd_verify(&args[2..]),
         "doctor" => cmd_doctor(&args[2..]),
         "watch" => cmd_watch(&args[2..]),
+        "hub" => cmd_hub(&args[2..]),
+        "triage" => cmd_triage(&args[2..]),
         "compile-rules" => cmd_compile_rules(&args[2..]),
         "merge-rules" => cmd_merge_rules(&args[2..]),
         "scan-rules" => cmd_scan_rules(&args[2..]),

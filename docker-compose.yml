@@ -1,0 +1,17 @@
+services:
+  shield-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: shield-prime-hub
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    volumes:
+      - ./data/hub:/var/lib/shield/data
+    command: ["hub", "--bind", "0.0.0.0:8787", "/var/lib/shield/data"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
