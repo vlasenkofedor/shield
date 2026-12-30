@@ -1443,8 +1443,9 @@ fn cmd_watch(args: &[String]) {
     let (opt_ship, rest) = strip_named_flag(&rest, "--ship-to");
     let (opt_qdir, rest) = strip_named_flag(&rest, "--quarantine-dir");
     let (strict, rest) = has_flag(&rest, "--strict");
+    let (auth_enabled, rest) = has_flag(&rest, "--auth");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch [--auth] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
         process::exit(2);
     }
     let pk = opt_pk.unwrap_or_else(dev_public_key);
@@ -1462,7 +1463,17 @@ fn cmd_watch(args: &[String]) {
 
     let ws_srv = opt_ws.as_deref().map(|addr| {
         let init = render_offline_dashboard_html_with_fleet("SHIELD-Prime Offline Watchdog", &[], "genesis", &[]);
-        let s = ws_server::OfflineWsServer::start(addr, init).expect("bind WS server");
+        let s = if auth_enabled {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (auth, boot_pw) = AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now);
+            println!("[WATCH AUTH] One-time admin bootstrap password (must change on first login): {boot_pw}");
+            ws_server::OfflineWsServer::start_secured(addr, init, auth).expect("bind secured WS server")
+        } else {
+            ws_server::OfflineWsServer::start(addr, init).expect("bind WS server")
+        };
         println!("[WATCH] Offline HTTP+WebSocket dashboard at http://{}/ (ws://{}/ws, metrics: /metrics)", s.local_addr(), s.local_addr());
         s
     });

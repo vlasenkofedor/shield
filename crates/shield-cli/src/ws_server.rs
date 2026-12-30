@@ -346,6 +346,58 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
         };
 
         // Admin RBAC endpoints for User & Node management + Audit Log
+        if request_line.starts_with("GET /api/me") {
+            let body = format!(
+                "{{\"username\":\"{}\",\"role\":\"{}\",\"csrf\":\"{}\"}}",
+                sess.username,
+                sess.role.as_str(),
+                sess.csrf_token
+            );
+            send_json(&mut stream, "200 OK", &body);
+            return;
+        }
+        if request_line.starts_with("POST /api/logout") {
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Set-Cookie: shield_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
+        if request_line.starts_with("GET /api/users") {
+            if !sess.role.can_manage_nodes_and_users() {
+                send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}");
+                return;
+            }
+            let Ok(auth) = auth_mtx.lock() else { return };
+            let items: Vec<String> = auth
+                .list_users()
+                .into_iter()
+                .map(|(u, r, mcp)| {
+                    format!(
+                        "{{\"username\":\"{u}\",\"role\":\"{}\",\"must_change_password\":{mcp}}}",
+                        r.as_str()
+                    )
+                })
+                .collect();
+            send_json(&mut stream, "200 OK", &format!("[{}]", items.join(",")));
+            return;
+        }
+        if request_line.starts_with("GET /api/nodes") {
+            let Ok(auth) = auth_mtx.lock() else { return };
+            let items: Vec<String> = auth
+                .list_nodes()
+                .into_iter()
+                .map(|n| {
+                    format!(
+                        "{{\"host_id\":\"{}\",\"hostname\":\"{}\",\"env_tag\":\"{}\",\"status\":\"{:?}\"}}",
+                        n.host_id, n.hostname, n.env_tag, n.status
+                    )
+                })
+                .collect();
+            send_json(&mut stream, "200 OK", &format!("[{}]", items.join(",")));
+            return;
+        }
         if request_line.starts_with("POST /api/users") {
             let uname = extract_json_str(&body_str, "username").unwrap_or_default();
             let pw = extract_json_str(&body_str, "password").unwrap_or_default();
