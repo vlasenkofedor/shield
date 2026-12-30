@@ -1468,10 +1468,13 @@ fn cmd_watch(args: &[String]) {
     let mut prev_hash = [0u8; 32];
     let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ledger_lines = String::new();
-    let mut metrics_lines = String::new();
+    let mut metrics_ring: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(1000);
     let mut incidents: Vec<(EvidenceBundle, PolicyAction)> = Vec::new();
     let mut rule_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut lat_samples: Vec<f64> = Vec::new();
+    const MAX_METRICS_LINES: usize = 1000;
+    const MAX_LEDGER_BYTES: usize = 5 * 1024 * 1024;
+    const MAX_INCIDENTS_MEM: usize = 500;
     let mut total_scanned = 0u64;
     let start_all = Instant::now();
     let mut cycle = 0usize;
@@ -1518,6 +1521,9 @@ fn cmd_watch(args: &[String]) {
                     Vec::new()
                 };
                 lat_samples.push(t_ev.elapsed().as_secs_f64() * 1_000_000.0);
+                if lat_samples.len() > 4096 {
+                    lat_samples.drain(0..2048);
+                }
 
                 let sev = if score > 0.90 || struct_rep.writable_executable_segment || yhits.iter().any(|h| h.severity >= 4) {
                     Severity::Critical
@@ -1580,6 +1586,13 @@ fn cmd_watch(args: &[String]) {
                     post_json_to_hub(hub_addr, &msg);
                 }
                 incidents.push((bundle, action));
+                if incidents.len() > MAX_INCIDENTS_MEM {
+                    incidents.remove(0);
+                }
+                if ledger_lines.len() > MAX_LEDGER_BYTES {
+                    let _ = fs::write(out_dir.join("incidents.chain.jsonl.1"), &ledger_lines);
+                    ledger_lines.clear();
+                }
             }
         }
 
@@ -1600,8 +1613,15 @@ fn cmd_watch(args: &[String]) {
             ..MetricsSnapshot::default()
         };
         snap.set_latencies_from_samples(&lat_samples);
-        metrics_lines.push_str(&snap.to_jsonl());
-        metrics_lines.push('\n');
+        if metrics_ring.len() >= MAX_METRICS_LINES {
+            metrics_ring.pop_front();
+        }
+        metrics_ring.push_back(snap.to_jsonl());
+        let mut metrics_out = String::with_capacity(metrics_ring.len() * 256);
+        for line in &metrics_ring {
+            metrics_out.push_str(line);
+            metrics_out.push('\n');
+        }
 
         if let Some(ref hub_addr) = opt_ship {
             let msg = format!("{{\"kind\":\"metrics\",\"metrics\":{}}}", snap.to_jsonl());
@@ -1619,7 +1639,7 @@ fn cmd_watch(args: &[String]) {
         );
         fs::write(out_dir.join("dashboard.html"), &html).expect("write dashboard.html");
         fs::write(out_dir.join("incidents.chain.jsonl"), &ledger_lines).expect("write incidents.chain.jsonl");
-        fs::write(out_dir.join("telemetry.metrics.jsonl"), &metrics_lines).expect("write telemetry.metrics.jsonl");
+        fs::write(out_dir.join("telemetry.metrics.jsonl"), &metrics_out).expect("write telemetry.metrics.jsonl");
         if let Some(ref srv) = ws_srv {
             srv.set_html(html);
             srv.set_metrics(snap.to_prometheus());
