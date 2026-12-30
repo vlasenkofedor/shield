@@ -1,0 +1,184 @@
+//! End-to-end integration tests for `shield-cli` production workflows.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn cli_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_shield-cli")
+}
+
+fn release_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../release")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("shield_e2e_{}_{}", name, std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
+    let dir = temp_dir("rules");
+    let seed = dir.join("prod.seed");
+    let pubk = dir.join("prod.pub");
+
+    let out = Command::new(cli_bin())
+        .args(["keygen", seed.to_str().unwrap(), pubk.to_str().unwrap()])
+        .output()
+        .expect("run keygen");
+    assert!(out.status.success(), "keygen failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let yar = dir.join("test.yar");
+    fs::write(
+        &yar,
+        "rule E2E_Stub {\n  meta:\n    mitre = \"T1027\"\n    severity = \"high\"\n  strings:\n    $a = { DE AD BE EF }\n  condition:\n    any of them\n}\n",
+    )
+    .unwrap();
+    let yar_shld = dir.join("yar.shld");
+    let out = Command::new(cli_bin())
+        .args([
+            "compile-rules",
+            "--key",
+            seed.to_str().unwrap(),
+            "yara",
+            yar.to_str().unwrap(),
+            yar_shld.to_str().unwrap(),
+            "e2e_yar",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "compile yara failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let sur = dir.join("test.rules");
+    fs::write(
+        &sur,
+        "alert tcp any any -> any any (msg:\"E2E C2\"; content:\"beacon=\"; classtype:trojan-activity; sid:9001;)\n",
+    )
+    .unwrap();
+    let sur_shld = dir.join("sur.shld");
+    let out = Command::new(cli_bin())
+        .args([
+            "compile-rules",
+            "--key",
+            seed.to_str().unwrap(),
+            "suricata",
+            sur.to_str().unwrap(),
+            sur_shld.to_str().unwrap(),
+            "e2e_sur",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let merged = dir.join("merged.shld");
+    let out = Command::new(cli_bin())
+        .args([
+            "merge-rules",
+            "--key",
+            seed.to_str().unwrap(),
+            merged.to_str().unwrap(),
+            "e2e_merged",
+            yar_shld.to_str().unwrap(),
+            sur_shld.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+
+    let out = Command::new(cli_bin())
+        .args(["verify", "--key", pubk.to_str().unwrap(), merged.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[VERIFY OK]"));
+
+    let sample = dir.join("sample.bin");
+    fs::write(&sample, b"prefix\xde\xad\xbe\xefbeacon=1").unwrap();
+    let out = Command::new(cli_bin())
+        .args([
+            "scan-rules",
+            "--key",
+            pubk.to_str().unwrap(),
+            merged.to_str().unwrap(),
+            "bytes",
+            sample.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 hits"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_e2e_doctor_scan_replay_and_bench_vs() {
+    let dir = temp_dir("pipelines");
+    let rel = release_dir();
+
+    // 1. doctor on release/
+    let out = Command::new(cli_bin())
+        .args(["doctor", rel.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "doctor failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("0 failed"));
+
+    // 2. scan with --rules and --ecs
+    let sarif = dir.join("scan.sarif.json");
+    let ecs = dir.join("scan.ecs.json");
+    let out = Command::new(cli_bin())
+        .args([
+            "scan",
+            "--rules",
+            rel.join("demo_yara_ed25519.shld").to_str().unwrap(),
+            "--ecs",
+            ecs.to_str().unwrap(),
+            rel.join("bytescope_elf_ed25519.shld").to_str().unwrap(),
+            cli_bin(),
+            sarif.to_str().unwrap(),
+            rel.join("binary30k_norm_sieve_ed25519.shld").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "scan failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::read_to_string(&sarif).unwrap().contains("2.1.0"));
+    assert!(fs::read_to_string(&ecs).unwrap().contains("8.11"));
+
+    // 3. replay-audit
+    let audit = dir.join("audit.log");
+    fs::write(
+        &audit,
+        "type=SYSCALL msg=audit(1700000000.1:1): syscall=59 pid=99 ppid=10 uid=33 euid=0 comm=\"bash\" exe=\"/bin/bash\"\n",
+    )
+    .unwrap();
+    let out = Command::new(cli_bin())
+        .args(["replay-audit", audit.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("seen=1 dropped=0 gap=false"));
+
+    // 4. bench-vs
+    let bench_json = dir.join("bench_vs.json");
+    let out = Command::new(cli_bin())
+        .args([
+            "bench-vs",
+            rel.join("ustate_goose_v3_ed25519.shld").to_str().unwrap(),
+            rel.join("benign_novelty_ed25519.shld").to_str().unwrap(),
+            rel.join("bytescope_elf_ed25519.shld").to_str().unwrap(),
+            bench_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "bench-vs failed: {}", String::from_utf8_lossy(&out.stderr));
+    let bj = fs::read_to_string(&bench_json).unwrap();
+    assert!(bj.contains("\"shield_prime_hybrid_net_caught\": 5"));
+    assert!(bj.contains("\"shield_prime_host_caught\": 6"));
+    assert!(bj.contains("\"shield_prime_binary_caught\": 2"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

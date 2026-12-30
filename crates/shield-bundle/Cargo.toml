@@ -1,0 +1,7 @@
+[package]
+name = "shield-bundle"
+version = "0.1.0"
+edition = "2021"
+description = "Signed .shld model bundle loader with schema validation and atomic A/B rollback"
+
+[dependencies]

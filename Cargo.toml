@@ -1,0 +1,13 @@
+[workspace]
+members = [
+    "crates/shield-core",
+    "crates/shield-rules",
+    "crates/shield-ingest",
+    "crates/shield-sensors-linux",
+    "crates/shield-ustate",
+    "crates/shield-bytescope",
+    "crates/shield-bundle",
+    "crates/shield-policy",
+    "crates/shield-cli",
+]
+resolver = "2"

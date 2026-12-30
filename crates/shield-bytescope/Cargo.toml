@@ -1,0 +1,7 @@
+[package]
+name = "shield-bytescope"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust zero-dependency SHIELD-ByteScope NEON INT8 binary/ELF forensic scanner"
+
+[dependencies]

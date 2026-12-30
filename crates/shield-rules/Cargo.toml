@@ -1,0 +1,7 @@
+[package]
+name = "shield-rules"
+version = "0.1.0"
+edition = "2021"
+description = "Tier-0 deterministic network (Suricata/Zeek) and host syscall/lineage (Falco/Tetragon/Wazuh) rule engine"
+
+[dependencies]

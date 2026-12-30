@@ -1,0 +1,7 @@
+[package]
+name = "shield-core"
+version = "0.1.0"
+edition = "2021"
+description = "SHIELD-Prime zero-dependency CPU-first SoA EntityStore, ESDR Router, and XorSieve runtime"
+
+[dependencies]

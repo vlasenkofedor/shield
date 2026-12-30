@@ -1,0 +1,15 @@
+[package]
+name = "shield-cli"
+version = "0.1.0"
+edition = "2021"
+description = "SHIELD-Prime production CLI: .shld bundle pack/verify, deterministic replay, and Standard Host soak benchmark"
+
+[dependencies]
+shield-core = { path = "../shield-core" }
+shield-rules = { path = "../shield-rules" }
+shield-ingest = { path = "../shield-ingest" }
+shield-sensors-linux = { path = "../shield-sensors-linux" }
+shield-ustate = { path = "../shield-ustate" }
+shield-bytescope = { path = "../shield-bytescope" }
+shield-bundle = { path = "../shield-bundle" }
+shield-policy = { path = "../shield-policy" }

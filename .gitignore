@@ -1,0 +1,30 @@
+# Build & IDE artifacts
+/target/
+.DS_Store
+*.swp
+*.swo
+/ui/quasar-dashboard/node_modules/
+/ui/quasar-dashboard/dist/
+/ui/quasar-dashboard/.quasar/
+
+# Exclude all datasets, model training pipelines, and trained model artifacts
+/DATASET/
+/training/
+/forge/
+/release/
+*.bin
+*.shld
+*.pt
+*.pth
+*.onnx
+*.safetensors
+
+# Exclude internal RU/UA Docs folder (public English documentation is in README.md)
+/Docs/
+
+# Exclude private signing keys and local runtime logs
+*.seed
+*.key
+*.sarif.json
+*.ecs.json
+*.chain.jsonl
