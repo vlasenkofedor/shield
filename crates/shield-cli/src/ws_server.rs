@@ -1214,5 +1214,62 @@ mod tests {
         c4.read_to_string(&mut r4).unwrap();
         assert!(r4.contains("403 Forbidden"));
         assert!(r4.contains("host_id_mismatch"));
+
+        // 4. HTTP-level logout revokes session cookie server-side (reusing old cookie returns 401)
+        let cookie_val = r3
+            .lines()
+            .find(|l| l.starts_with("Set-Cookie: shield_session="))
+            .and_then(|l| l.strip_prefix("Set-Cookie: shield_session="))
+            .and_then(|l| l.split(';').next())
+            .expect("session cookie");
+        let csrf_val = extract_json_str(&r3, "csrf").expect("csrf token");
+        let chg_body =
+            format!("{{\"old_password\":\"{boot_pw2}\",\"new_password\":\"NewStrongPass#2026\"}}");
+        let mut c5 = TcpStream::connect(srv.local_addr()).unwrap();
+        c5.write_all(
+            format!(
+                "POST /api/change-password HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie_val}\r\nX-CSRF-Token: {csrf_val}\r\nContent-Length: {}\r\n\r\n{}",
+                chg_body.len(),
+                chg_body
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r5 = String::new();
+        c5.read_to_string(&mut r5).unwrap();
+        assert!(r5.contains("200 OK"));
+
+        // GET /api/me succeeds before logout
+        let mut c6 = TcpStream::connect(srv.local_addr()).unwrap();
+        c6.write_all(
+            format!("GET /api/me HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie_val}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut r6 = String::new();
+        c6.read_to_string(&mut r6).unwrap();
+        assert!(r6.contains("200 OK"));
+
+        // POST /api/logout revokes token server-side
+        let mut c7 = TcpStream::connect(srv.local_addr()).unwrap();
+        c7.write_all(
+            format!("POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie_val}\r\nContent-Length: 0\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut r7 = String::new();
+        c7.read_to_string(&mut r7).unwrap();
+        assert!(r7.contains("200 OK"));
+
+        // Reusing old cookie after logout MUST return 401 Unauthorized
+        let mut c8 = TcpStream::connect(srv.local_addr()).unwrap();
+        c8.write_all(
+            format!("GET /api/me HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie_val}\r\n\r\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut r8 = String::new();
+        c8.read_to_string(&mut r8).unwrap();
+        assert!(r8.contains("401 Unauthorized"));
     }
 }

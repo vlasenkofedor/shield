@@ -59,6 +59,33 @@ fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
         "pack without --key must fail"
     );
 
+    // --help and --version smoke checks
+    let help_out = Command::new(cli_bin()).arg("--help").output().unwrap();
+    assert!(help_out.status.success());
+    assert!(String::from_utf8_lossy(&help_out.stdout).contains("SHIELD-Prime CLI"));
+    let ver_out = Command::new(cli_bin()).arg("--version").output().unwrap();
+    assert!(ver_out.status.success());
+    assert!(String::from_utf8_lossy(&ver_out.stdout).contains("shield-cli"));
+
+    // keygen must refuse writing private seed over a symlink
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"do_not_overwrite").unwrap();
+        let sym_seed = dir.join("sym.seed");
+        std::os::unix::fs::symlink(&victim, &sym_seed).unwrap();
+        let sym_out = Command::new(cli_bin())
+            .args([
+                "keygen",
+                sym_seed.to_str().unwrap(),
+                dir.join("sym.pub").to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!sym_out.status.success(), "keygen must refuse symlink seed");
+        assert_eq!(fs::read(&victim).unwrap(), b"do_not_overwrite");
+    }
+
     let yar = dir.join("test.yar");
     fs::write(
         &yar,

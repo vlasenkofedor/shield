@@ -57,13 +57,36 @@ fn is_loopback_target(addr: &str) -> bool {
 
 fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write;
+    if let Ok(md) = fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write secret to symlink or non-regular file",
+            ));
+        }
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
+            if let Ok(md) = fs::symlink_metadata(parent) {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to use symlink as secret parent directory",
+                    ));
+                }
+            }
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                let dmode = fs::symlink_metadata(parent)?.permissions().mode() & 0o777;
+                if dmode != 0o700 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("secret directory mode expected 0700, got {dmode:o}"),
+                    ));
+                }
             }
         }
     }
@@ -80,7 +103,14 @@ fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        let fmode = fs::symlink_metadata(path)?.permissions().mode() & 0o777;
+        if fmode != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("secret file mode expected 0600, got {fmode:o}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -3082,6 +3112,20 @@ fn main() {
         process::exit(2);
     }
     match args[1].as_str() {
+        "-h" | "--help" | "help" => {
+            println!("SHIELD-Prime CLI v{}", env!("CARGO_PKG_VERSION"));
+            println!("Usage: shield-cli <command> [options]");
+            println!("Commands: keygen, pack, verify, doctor, watch, hub, enroll, triage, compile-rules, merge-rules, scan-rules, replay-audit, soak, infer, scan, scan-dir, replay-stream, monitor, bench-vs");
+            println!("Run `shield-cli <command>` without arguments for command-specific flags.");
+        }
+        "-V" | "--version" => {
+            println!(
+                "shield-cli {} ({}/{})",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            );
+        }
         "keygen" => cmd_keygen(&args[2..]),
         "pack" => cmd_pack(&args[2..]),
         "verify" => cmd_verify(&args[2..]),

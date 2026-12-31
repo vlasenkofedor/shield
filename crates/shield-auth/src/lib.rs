@@ -189,7 +189,7 @@ pub struct AuthEngine {
 
 impl AuthEngine {
     /// Loads persisted auth/node/audit state from `state_dir/auth_state.v1` if it exists;
-    /// otherwise performs a one-time CSPRNG bootstrap for `admin`, writes the secret to
+    /// otherwise performs a transactional one-time CSPRNG bootstrap for `admin`, writes the secret to
     /// `state_dir/bootstrap.secret` (`0600`), and returns `(engine, Some(one_time_password))`.
     /// Subsequent restarts return `(engine, None)` and preserve all users, nodes, revocations, and audit logs.
     ///
@@ -200,22 +200,47 @@ impl AuthEngine {
         pbkdf2_iters: u32,
         now_sec: u64,
     ) -> Result<(Self, Option<String>), AuthError> {
+        Self::load_or_bootstrap_with_rng(state_dir, pbkdf2_iters, now_sec, try_random_bytes_32)
+    }
+
+    /// Transactional bootstrap with injectable 32-byte CSPRNG source (enables deterministic failure testing).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::RngUnavailable`] or [`AuthError::PersistenceError`] without leaving partial state.
+    pub fn load_or_bootstrap_with_rng<F>(
+        state_dir: &Path,
+        pbkdf2_iters: u32,
+        now_sec: u64,
+        mut rng_32: F,
+    ) -> Result<(Self, Option<String>), AuthError>
+    where
+        F: FnMut() -> Result<[u8; 32], AuthError>,
+    {
         create_private_dir(state_dir)?;
         let state_file = state_dir.join("auth_state.v1");
         if state_file.exists() {
             let engine = Self::load_state_file(&state_file, state_dir.to_path_buf(), pbkdf2_iters)?;
             return Ok((engine, None));
         }
-        let bootstrap_pw = random_password_20()?;
-        let mut engine =
-            Self::bootstrap_with_password_checked(pbkdf2_iters, &bootstrap_pw, now_sec)?;
+        // Generate all entropy BEFORE writing any file (fail-closed on RNG failure)
+        let pw_raw = rng_32()?;
+        let salt_raw = rng_32()?;
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&salt_raw[..16]);
+        let bootstrap_pw = format_password_20(&pw_raw);
+        let mut engine = Self::bootstrap_with_salt(pbkdf2_iters, &bootstrap_pw, salt, now_sec);
         engine.state_dir = Some(state_dir.to_path_buf());
-        engine.save_state()?;
+
+        // Transactional order: write bootstrap.secret first; if auth_state.v1 fails, remove bootstrap.secret
         let secret_file = state_dir.join("bootstrap.secret");
         write_private_file(
             &secret_file,
             format!("username=admin\nbootstrap_password={bootstrap_pw}\n").as_bytes(),
         )?;
+        if let Err(e) = engine.save_state() {
+            let _ = std::fs::remove_file(&secret_file);
+            return Err(e);
+        }
         Ok((engine, Some(bootstrap_pw)))
     }
 
@@ -241,6 +266,21 @@ impl AuthEngine {
         bootstrap_pw: &str,
         now_sec: u64,
     ) -> Result<Self, AuthError> {
+        let salt = try_random_bytes_16()?;
+        Ok(Self::bootstrap_with_salt(
+            pbkdf2_iters,
+            bootstrap_pw,
+            salt,
+            now_sec,
+        ))
+    }
+
+    fn bootstrap_with_salt(
+        pbkdf2_iters: u32,
+        bootstrap_pw: &str,
+        salt: [u8; 16],
+        now_sec: u64,
+    ) -> Self {
         let mut engine = Self {
             pbkdf2_iters,
             state_dir: None,
@@ -253,7 +293,6 @@ impl AuthEngine {
             audit_prev_hash: [0u8; 32],
             audit_entries: Vec::new(),
         };
-        let salt = try_random_bytes_16()?;
         let pw_hash = pbkdf2_hmac_sha256(bootstrap_pw.as_bytes(), &salt, pbkdf2_iters);
         engine.users.insert(
             "admin".to_string(),
@@ -268,7 +307,7 @@ impl AuthEngine {
             },
         );
         engine.record_audit("SYSTEM", "BOOTSTRAP_ADMIN", "admin", now_sec);
-        Ok(engine)
+        engine
     }
 
     fn save_state(&self) -> Result<(), AuthError> {
@@ -490,6 +529,7 @@ impl AuthEngine {
         };
         self.sessions.insert(token, sess.clone());
         self.record_audit(username, "LOGIN_OK", client_ip, now_sec);
+        let _ = self.save_state();
         Ok(sess)
     }
 
@@ -520,10 +560,11 @@ impl AuthEngine {
         Ok(sess.clone())
     }
 
-    /// Server-side session revocation on logout.
+    /// Server-side session revocation on logout with durable audit persistence.
     pub fn logout(&mut self, token: &str, now_sec: u64) -> bool {
         if let Some(sess) = self.sessions.remove(token) {
             self.record_audit(&sess.username, "LOGOUT", &sess.username, now_sec);
+            let _ = self.save_state();
             true
         } else {
             false
@@ -1003,28 +1044,51 @@ pub fn try_random_bytes_32() -> Result<[u8; 32], AuthError> {
     Ok(buf)
 }
 
-fn random_password_20() -> Result<String, AuthError> {
+fn format_password_20(raw: &[u8; 32]) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*";
-    let raw = try_random_bytes_32()?;
     let mut s = String::with_capacity(20);
     for &b in raw.iter().take(20) {
         s.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
     }
-    Ok(s)
+    s
+}
+
+fn random_password_20() -> Result<String, AuthError> {
+    let raw = try_random_bytes_32()?;
+    Ok(format_password_20(&raw))
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), AuthError> {
+    if let Ok(md) = std::fs::symlink_metadata(dir) {
+        if md.file_type().is_symlink() || !md.is_dir() {
+            return Err(AuthError::PersistenceError);
+        }
+    }
     std::fs::create_dir_all(dir).map_err(|_| AuthError::PersistenceError)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| AuthError::PersistenceError)?;
+        let mode = std::fs::symlink_metadata(dir)
+            .map_err(|_| AuthError::PersistenceError)?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o700 {
+            return Err(AuthError::PersistenceError);
+        }
     }
     Ok(())
 }
 
 fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
     use std::io::Write;
+    if let Ok(md) = std::fs::symlink_metadata(path) {
+        if md.file_type().is_symlink() || !md.is_file() {
+            return Err(AuthError::PersistenceError);
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -1038,7 +1102,16 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| AuthError::PersistenceError)?;
+        let mode = std::fs::symlink_metadata(path)
+            .map_err(|_| AuthError::PersistenceError)?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o600 {
+            return Err(AuthError::PersistenceError);
+        }
     }
     Ok(())
 }
@@ -1316,6 +1389,16 @@ mod tests {
         let boot_pw = boot_pw.expect("first boot must emit one-time password");
         assert!(dir.join("bootstrap.secret").exists());
         assert!(dir.join("auth_state.v1").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bmode = std::fs::symlink_metadata(dir.join("bootstrap.secret"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(bmode, 0o600, "bootstrap.secret must be 0600");
+        }
 
         // Huge password rejected before PBKDF2
         let huge = "A".repeat(MAX_PASSWORD_LEN + 10);
@@ -1363,9 +1446,39 @@ mod tests {
             AuthError::Unauthorized
         );
 
-        // Restart: reloads persisted state, NO new bootstrap, old password fails, new works, node stays Revoked
+        // First boot: verify strict 0700 dir and 0600 auth_state.v1 + bootstrap.secret modes
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dmode = std::fs::symlink_metadata(&dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let smode = std::fs::symlink_metadata(dir.join("auth_state.v1"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dmode, 0o700, "state dir must be 0700");
+            assert_eq!(smode, 0o600, "auth_state.v1 must be 0600");
+        }
+
+        // Restart: reloads persisted state, NO new bootstrap, old password fails, new works, node stays Revoked, LOGOUT audit persisted
         let (mut a2, boot2) = AuthEngine::load_or_bootstrap(&dir, 50, 3000).unwrap();
         assert!(boot2.is_none());
+        assert!(
+            a2.audit_entries()
+                .iter()
+                .any(|e| e.contains("\"action\":\"LOGOUT\"")),
+            "LOGOUT audit event must persist across restart"
+        );
+        assert!(
+            a2.audit_entries()
+                .iter()
+                .any(|e| e.contains("\"action\":\"LOGIN_OK\"")),
+            "LOGIN_OK audit event must persist across restart"
+        );
         assert_eq!(
             a2.login("admin", &boot_pw, "127.0.0.1", 3001).unwrap_err(),
             AuthError::InvalidCredentials
@@ -1377,6 +1490,49 @@ mod tests {
         let nodes = a2.list_nodes();
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].status, NodeStatus::Revoked);
+
+        // RNG failure during bootstrap must fail closed with zero partial files written
+        let rng_dir =
+            std::env::temp_dir().join(format!("shield_auth_rngfail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&rng_dir);
+        let rng_res = AuthEngine::load_or_bootstrap_with_rng(&rng_dir, 50, 4000, || {
+            Err(AuthError::RngUnavailable)
+        });
+        assert!(matches!(rng_res, Err(AuthError::RngUnavailable)));
+        assert!(!rng_dir.join("auth_state.v1").exists());
+        assert!(!rng_dir.join("bootstrap.secret").exists());
+        let _ = std::fs::remove_dir_all(&rng_dir);
+
+        // Symlink refusal & permissive existing file tightening (0644 -> 0600)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p_dir =
+                std::env::temp_dir().join(format!("shield_auth_perm_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p_dir);
+            create_private_dir(&p_dir).unwrap();
+            let target = p_dir.join("victim.txt");
+            std::fs::write(&target, b"keep").unwrap();
+            let sym = p_dir.join("secret_link");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            assert_eq!(
+                write_private_file(&sym, b"overwrite").unwrap_err(),
+                AuthError::PersistenceError
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+
+            let perm_file = p_dir.join("was_0644");
+            std::fs::write(&perm_file, b"old").unwrap();
+            std::fs::set_permissions(&perm_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_file(&perm_file, b"tight").unwrap();
+            let m = std::fs::symlink_metadata(&perm_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(m, 0o600);
+            let _ = std::fs::remove_dir_all(&p_dir);
+        }
 
         // XSS / JSON escaping check
         let esc = escape_json_str("</script><img onerror=\"alert(1)\">\n\x07");
