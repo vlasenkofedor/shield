@@ -246,6 +246,10 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Default Username:** `admin`
 - **Default Initial Password:** `SHIELD-Prime-Init!` *(forced to be changed on first login at `/change-password`, minimum 8 characters and different from the initial password)*
 - **Production Random Bootstrap (Optional):** Set `SHIELD_RANDOM_BOOTSTRAP=1` before starting `hub` or `watch --auth` to generate a random 20-character one-time password from `/dev/urandom` instead of the default initial password.
+- **How to Reset Admin Password / Clear Brute-Force Lockout (`429 locked_out`):**
+  1. Stop the running `shield-cli hub` or `shield-cli watch --auth` process (or `docker compose restart shield-hub`).
+  2. Start it again — the `admin` account resets to `SHIELD-Prime-Init!` (or a fresh random 20-char password if `SHIELD_RANDOM_BOOTSTRAP=1` is set) with `must_change_password = true` and cleared rate-limit lockouts.
+  3. Open `http://127.0.0.1:8787/login`, sign in with `admin` / `SHIELD-Prime-Init!`, and set your new password on `/change-password`. *(Note: after 5 wrong login attempts within 5 minutes, IP/user lockout lasts 15 minutes unless the service is restarted.)*
 
 ```bash
 # 1. Start the Hub (prints the one-time 20-char bootstrap password for 'admin')
