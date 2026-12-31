@@ -4,22 +4,22 @@ version = 4
 
 [[package]]
 name = "shield-auth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "shield-bundle",
 ]
 
 [[package]]
 name = "shield-bundle"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-bytescope"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "shield-auth",
  "shield-bundle",
@@ -34,24 +34,24 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-ingest"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-policy"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-rules"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-sensors-linux"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "shield-ustate"
-version = "0.1.0"
+version = "0.1.1"

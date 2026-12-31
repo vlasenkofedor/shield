@@ -447,9 +447,9 @@ SHA-256 sums; it does not verify the provenance attestation automatically.
 (tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role hub)
 ```
 
-**Установка закреплённого релиза (`v0.1.0`):**
+**Установка закреплённого релиза (`v0.1.1`):**
 ```bash
-(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/download/v0.1.0/install.sh && sudo bash "$tmp" --role hub --version v0.1.0)
+(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/download/v0.1.1/install.sh && sudo bash "$tmp" --role hub --version v0.1.1)
 ```
 
 **Что делает установщик:**
