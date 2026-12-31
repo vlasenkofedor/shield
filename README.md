@@ -443,7 +443,7 @@ Then run Steps 4 and 5 identically via `ssh -J ops@bastion.corp.local ops@10.20.
 - **Requirements:** `root` / `sudo`, `systemd`, `curl`.
 - **Scope:** `scripts/install.sh` supports two separate roles:
   - `--role hub` installs and starts **`shield-hub.service`** (`shield-cli hub`, user `shield`, loopback `127.0.0.1:8787`, dashboard & ingest collector).
-  - `--role agent` installs both mutually exclusive agent units — **`shield-agent.service`** (polling-only, zero capabilities) and **`shield-agent-ebpf.service`** (CO-RE eBPF, `CAP_BPF` + `CAP_PERFMON` + `CAP_DAC_READ_SEARCH`) — plus `/usr/local/libexec/shield-agent-start` and `/etc/shield-agent/agent.env` **without enabling or starting either service**. Keys, signed bundles, and optional Hub enrollment must be provisioned before enabling one profile.
+  - `--role agent` installs both mutually exclusive agent units — **`shield-agent.service`** (polling-only, zero capabilities) and **`shield-agent-ebpf.service`** (CO-RE eBPF, `CAP_BPF` + `CAP_PERFMON` + `CAP_DAC_READ_SEARCH`) — plus `/usr/local/libexec/shield-agent-start` and `/etc/shield-agent/agent.env`. On a **fresh install**, neither unit is enabled or started until keys, signed bundles, and optional Hub enrollment are provisioned; on an **upgrade**, the installer preserves the existing profile and `enabled`/`active` state (see upgrade migration below).
 
 **Install the latest release:**
 ```bash
@@ -480,7 +480,7 @@ curl -fsSI http://127.0.0.1:8787/login
 
 ### Install and Configure the Linux Live Sensor Agent (`shield-agent.service` / `shield-agent-ebpf.service`)
 
-`shield-hub.service` and the agent units are separate systemd services with separate system users (`shield` vs `shield-agent`) and separate directories (`/var/lib/shield` vs `/etc/shield-agent` + `/var/lib/shield-agent`). Running the installer with `--role agent` **is not sufficient by itself** to start monitoring: it installs the binary, both mutually exclusive agent units, the wrapper, and the shared config template, and leaves both units disabled until you provide your public key, signed bundles, and optional Hub enrollment.
+`shield-hub.service` and the agent units are separate systemd services with separate system users (`shield` vs `shield-agent`) and separate directories (`/var/lib/shield` vs `/etc/shield-agent` + `/var/lib/shield-agent`). On a **fresh installation**, running the installer with `--role agent` **is not sufficient by itself** to start monitoring: it installs the binary, both mutually exclusive agent units, the wrapper, and the shared config template, and leaves both units disabled and inactive until you provide your public key, signed bundles, and optional Hub enrollment.
 
 **Choose one mutually exclusive profile:**
 - **`shield-agent.service` (Polling-only — least-privilege default):** sets `SHIELD_EBPF=0` and grants **zero Linux capabilities** (`CapabilityBoundingSet=`). Use this profile whenever eBPF is not needed or kernel BTF/capabilities are unavailable.
@@ -536,6 +536,15 @@ sudo systemctl enable --now shield-agent-ebpf.service
 sudo systemctl disable --now shield-agent-ebpf.service
 sudo systemctl enable --now shield-agent.service
 ```
+- Because both units declare `Conflicts=` on each other, starting one automatically stops the other so at most one profile runs at a time.
+- **Do not leave both units `enabled` at the same time:** at boot, `systemd` resolves the mutual `Conflicts=` nondeterministically (starting one and cancelling the other), and `install.sh --role agent` will refuse to upgrade until one unit is disabled (`sudo systemctl disable --now <unwanted>.service`).
+
+**Upgrading from a single-unit (`shield-agent.service`) or existing split installation:**
+- `install.sh --role agent` verifies all downloaded `SHA256SUMS` and inspects existing systemd state **before** modifying any file on disk.
+- **From a legacy single-unit install:** the installer reads `SHIELD_EBPF` from `/etc/shield-agent/agent.env` (`1` or unset -> `shield-agent-ebpf.service`, `0` -> `shield-agent.service`), stops the legacy process if active (so no old process remains running with stale capabilities), installs both new units without overwriting `/etc/shield-agent/agent.env`, runs `systemctl daemon-reload`, transfers the `enabled`/`disabled` state to the matching profile, and restarts it if it was previously active.
+- **From an existing split install:** the installer preserves `/etc/shield-agent/agent.env` and the `enabled`/`disabled` state, stops the active profile if running, updates the binary/units/wrapper, runs `systemctl daemon-reload`, and starts the same profile again.
+- **Fail-closed on ambiguity:** if `SHIELD_EBPF` is invalid (not `0`/`1`), `agent.env` is missing/unreadable, custom drop-ins exist under `/etc/systemd/system/shield-agent.service.d/`, the legacy unit state is neither `enabled` nor `disabled`, or both split units are `enabled`, the installer aborts **before changing any files** and prints manual remediation steps.
+- **Brief monitoring gap:** stopping the active service before replacing files and restarting it introduces a brief monitoring interruption (typically a few seconds) during the upgrade.
 
 **Inspect and manage the active agent profile:**
 ```bash

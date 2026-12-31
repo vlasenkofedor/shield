@@ -43,6 +43,13 @@ verify_checksum() {
     || die "checksum verification failed for $asset"
 }
 
+unit_enabled_state() {
+  local unit="$1"
+  local state
+  state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+  printf '%s' "$state"
+}
+
 role="hub"
 version="latest"
 while (($#)); do
@@ -175,6 +182,78 @@ for asset in "$AGENT_SERVICE_NAME" "$AGENT_EBPF_SERVICE_NAME" "$AGENT_ENV_EXAMPL
   verify_checksum "$temporary_dir" "$asset"
 done
 
+# Pre-flight inspection BEFORE modifying any files or services on the host.
+poll_unit_path="/etc/systemd/system/$AGENT_SERVICE_NAME"
+ebpf_unit_path="/etc/systemd/system/$AGENT_EBPF_SERVICE_NAME"
+install_mode="fresh"
+legacy_active=0
+legacy_enabled_state=""
+target_service=""
+split_active_unit=""
+
+if [[ ! -e "$poll_unit_path" && ! -e "$ebpf_unit_path" ]]; then
+  install_mode="fresh"
+elif [[ -e "$ebpf_unit_path" ]] || { [[ -f "$poll_unit_path" ]] && grep -Fq -- '--mode polling' "$poll_unit_path"; }; then
+  install_mode="split-upgrade"
+  poll_en="$(unit_enabled_state "$AGENT_SERVICE_NAME")"
+  ebpf_en="$(unit_enabled_state "$AGENT_EBPF_SERVICE_NAME")"
+  if [[ "$poll_en" == "enabled" && "$ebpf_en" == "enabled" ]]; then
+    die "both $AGENT_SERVICE_NAME and $AGENT_EBPF_SERVICE_NAME are enabled; disable one first (e.g. sudo systemctl disable --now $AGENT_EBPF_SERVICE_NAME) and re-run"
+  fi
+  poll_act=0
+  ebpf_act=0
+  systemctl is-active --quiet "$AGENT_SERVICE_NAME" && poll_act=1 || true
+  systemctl is-active --quiet "$AGENT_EBPF_SERVICE_NAME" && ebpf_act=1 || true
+  if [[ "$poll_act" -eq 1 && "$ebpf_act" -eq 1 ]]; then
+    die "both $AGENT_SERVICE_NAME and $AGENT_EBPF_SERVICE_NAME appear active; stop one manually and re-run"
+  fi
+  if [[ "$poll_act" -eq 1 ]]; then
+    split_active_unit="$AGENT_SERVICE_NAME"
+  elif [[ "$ebpf_act" -eq 1 ]]; then
+    split_active_unit="$AGENT_EBPF_SERVICE_NAME"
+  fi
+else
+  install_mode="legacy-migrate"
+  legacy_enabled_state="$(unit_enabled_state "$AGENT_SERVICE_NAME")"
+  case "$legacy_enabled_state" in
+    enabled|disabled) ;;
+    *)
+      die "ambiguous enabled state for legacy $AGENT_SERVICE_NAME (is-enabled=${legacy_enabled_state:-unknown}); resolve manually (stop/disable or inspect unit) before upgrading"
+      ;;
+  esac
+  if [[ -d "/etc/systemd/system/${AGENT_SERVICE_NAME}.d" ]] \
+    && grep -Rqs '.' "/etc/systemd/system/${AGENT_SERVICE_NAME}.d" 2>/dev/null; then
+    die "custom systemd drop-ins found in /etc/systemd/system/${AGENT_SERVICE_NAME}.d; review and remove/migrate them manually before upgrading to split agent profiles"
+  fi
+  systemctl is-active --quiet "$AGENT_SERVICE_NAME" && legacy_active=1 || true
+
+  env_file="$AGENT_CONFIG_DIR/agent.env"
+  [[ -f "$env_file" && -r "$env_file" && ! -L "$env_file" ]] \
+    || die "cannot determine previous agent mode: $env_file is missing or not a regular file; stop $AGENT_SERVICE_NAME, inspect config, and re-run"
+
+  legacy_ebpf="$(env -i bash -c 'set -e; source "$1"; printf "%s" "${SHIELD_EBPF-__UNSET__}"' _ "$env_file" 2>/dev/null)" \
+    || die "could not parse $env_file; fix syntax errors before upgrading"
+  case "$legacy_ebpf" in
+    __UNSET__|""|1)
+      target_service="$AGENT_EBPF_SERVICE_NAME"
+      ;;
+    0)
+      target_service="$AGENT_SERVICE_NAME"
+      ;;
+    *)
+      die "invalid SHIELD_EBPF='$legacy_ebpf' in $env_file (expected 0 or 1); fix $env_file or stop/disable $AGENT_SERVICE_NAME manually before upgrading"
+      ;;
+  esac
+fi
+
+# Stop active agent process BEFORE replacing unit files/binary so an old process
+# is never left running with stale capabilities.
+if [[ "$install_mode" == "legacy-migrate" && "$legacy_active" -eq 1 ]]; then
+  systemctl stop "$AGENT_SERVICE_NAME"
+elif [[ "$install_mode" == "split-upgrade" && -n "$split_active_unit" ]]; then
+  systemctl stop "$split_active_unit"
+fi
+
 if ! getent group shield-agent >/dev/null; then
   groupadd --system shield-agent
 fi
@@ -200,9 +279,9 @@ install -o root -g root -m 0755 "$temporary_dir/unpacked/shield-cli" \
 install -o root -g root -m 0755 "$temporary_dir/$AGENT_START_SCRIPT" \
   "$LIBEXEC_DIR/$AGENT_START_SCRIPT"
 install -o root -g root -m 0644 "$temporary_dir/$AGENT_SERVICE_NAME" \
-  "/etc/systemd/system/$AGENT_SERVICE_NAME"
+  "$poll_unit_path"
 install -o root -g root -m 0644 "$temporary_dir/$AGENT_EBPF_SERVICE_NAME" \
-  "/etc/systemd/system/$AGENT_EBPF_SERVICE_NAME"
+  "$ebpf_unit_path"
 install -o root -g shield-agent -m 0640 "$temporary_dir/$AGENT_ENV_EXAMPLE" \
   "$AGENT_CONFIG_DIR/agent.env.example"
 
@@ -212,6 +291,34 @@ if [[ ! -f "$AGENT_CONFIG_DIR/agent.env" ]]; then
 fi
 
 systemctl daemon-reload
+
+if [[ "$install_mode" == "legacy-migrate" ]]; then
+  if [[ "$legacy_enabled_state" == "enabled" ]]; then
+    if [[ "$target_service" == "$AGENT_EBPF_SERVICE_NAME" ]]; then
+      systemctl disable "$AGENT_SERVICE_NAME" >/dev/null
+      systemctl enable "$AGENT_EBPF_SERVICE_NAME" >/dev/null
+    fi
+  fi
+  if [[ "$legacy_active" -eq 1 ]]; then
+    systemctl start "$target_service"
+  fi
+  printf 'SHIELD-Prime Agent migrated from legacy single unit to %s.\n' "$target_service"
+  printf 'Preserved state: enabled=%s, active=%s (existing %s/agent.env was kept).\n' \
+    "$legacy_enabled_state" "$([[ "$legacy_active" -eq 1 ]] && printf 'yes' || printf 'no')" "$AGENT_CONFIG_DIR"
+  exit 0
+fi
+
+if [[ "$install_mode" == "split-upgrade" ]]; then
+  if [[ -n "$split_active_unit" ]]; then
+    systemctl start "$split_active_unit"
+    printf 'SHIELD-Prime Agent upgraded and restarted %s (existing %s/agent.env and enabled state preserved).\n' \
+      "$split_active_unit" "$AGENT_CONFIG_DIR"
+  else
+    printf 'SHIELD-Prime Agent upgraded (no profile was active; existing %s/agent.env and enabled state preserved).\n' \
+      "$AGENT_CONFIG_DIR"
+  fi
+  exit 0
+fi
 
 printf 'SHIELD-Prime Agent files installed; neither %s nor %s was enabled or started.\n' \
   "$AGENT_SERVICE_NAME" "$AGENT_EBPF_SERVICE_NAME"
