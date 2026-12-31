@@ -29,7 +29,35 @@ fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
         .args(["keygen", seed.to_str().unwrap(), pubk.to_str().unwrap()])
         .output()
         .expect("run keygen");
-    assert!(out.status.success(), "keygen failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&seed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private seed must have 0600 permissions");
+    }
+
+    // Production binary must refuse pack/verify without explicit --key (no embedded default dev key)
+    let raw_dummy = dir.join("dummy.bin");
+    fs::write(&raw_dummy, b"payload").unwrap();
+    let no_key_pack = Command::new(cli_bin())
+        .args([
+            "pack",
+            raw_dummy.to_str().unwrap(),
+            dir.join("x.shld").to_str().unwrap(),
+            "m",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !no_key_pack.status.success(),
+        "pack without --key must fail"
+    );
 
     let yar = dir.join("test.yar");
     fs::write(
@@ -50,7 +78,11 @@ fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "compile yara failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "compile yara failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     let sur = dir.join("test.rules");
     fs::write(
@@ -89,7 +121,12 @@ fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
     assert!(out.status.success());
 
     let out = Command::new(cli_bin())
-        .args(["verify", "--key", pubk.to_str().unwrap(), merged.to_str().unwrap()])
+        .args([
+            "verify",
+            "--key",
+            pubk.to_str().unwrap(),
+            merged.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -117,38 +154,15 @@ fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
 #[test]
 fn test_e2e_doctor_scan_replay_and_bench_vs() {
     let dir = temp_dir("pipelines");
-    let rel = release_dir();
-
-    // 1. doctor on release/
+    let seed = dir.join("ephemeral.seed");
+    let pubk = dir.join("ephemeral.pub");
     let out = Command::new(cli_bin())
-        .args(["doctor", rel.to_str().unwrap()])
+        .args(["keygen", seed.to_str().unwrap(), pubk.to_str().unwrap()])
         .output()
         .unwrap();
-    assert!(out.status.success(), "doctor failed: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("0 failed"));
+    assert!(out.status.success());
 
-    // 2. scan with --rules and --ecs
-    let sarif = dir.join("scan.sarif.json");
-    let ecs = dir.join("scan.ecs.json");
-    let out = Command::new(cli_bin())
-        .args([
-            "scan",
-            "--rules",
-            rel.join("demo_yara_ed25519.shld").to_str().unwrap(),
-            "--ecs",
-            ecs.to_str().unwrap(),
-            rel.join("bytescope_elf_ed25519.shld").to_str().unwrap(),
-            cli_bin(),
-            sarif.to_str().unwrap(),
-            rel.join("binary30k_norm_sieve_ed25519.shld").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "scan failed: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(fs::read_to_string(&sarif).unwrap().contains("2.1.0"));
-    assert!(fs::read_to_string(&ecs).unwrap().contains("8.11"));
-
-    // 3. replay-audit
+    // 1. replay-audit (always runs even in clean clone without external release/ weights)
     let audit = dir.join("audit.log");
     fs::write(
         &audit,
@@ -156,25 +170,117 @@ fn test_e2e_doctor_scan_replay_and_bench_vs() {
     )
     .unwrap();
     let out = Command::new(cli_bin())
-        .args(["replay-audit", audit.to_str().unwrap()])
+        .args([
+            "replay-audit",
+            "--key",
+            pubk.to_str().unwrap(),
+            audit.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "replay-audit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stdout).contains("seen=1 dropped=0 gap=false"));
 
-    // 4. bench-vs
+    // 2. If local release/ raw model weights exist, pack with ephemeral key and run doctor/scan/bench-vs
+    let rel = release_dir();
+    let bs_bin = rel.join("bytescope_elf_native_int8.bin");
+    let goose_bin = rel.join("ustate_goose_native_int8.bin");
+    let nov_bin = rel.join("benign_novelty_v2_native.bin");
+    if !(bs_bin.exists() && goose_bin.exists() && nov_bin.exists()) {
+        eprintln!("[SKIP] external release/ model weights not present in clean clone");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let bdir = dir.join("bundles");
+    fs::create_dir_all(&bdir).unwrap();
+    let bs_shld = bdir.join("bytescope_elf_ed25519.shld");
+    let goose_shld = bdir.join("ustate_goose_v3_ed25519.shld");
+    let nov_shld = bdir.join("benign_novelty_ed25519.shld");
+    for (src, dst, name) in [
+        (&bs_bin, &bs_shld, "bytescope_elf_native_int8_v1"),
+        (&goose_bin, &goose_shld, "ustate_goose_v3_int8"),
+        (&nov_bin, &nov_shld, "benign_novelty_v2"),
+    ] {
+        let p = Command::new(cli_bin())
+            .args([
+                "pack",
+                "--key",
+                seed.to_str().unwrap(),
+                src.to_str().unwrap(),
+                dst.to_str().unwrap(),
+                name,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            p.status.success(),
+            "pack {name} failed: {}",
+            String::from_utf8_lossy(&p.stderr)
+        );
+    }
+
+    let out = Command::new(cli_bin())
+        .args([
+            "doctor",
+            "--key",
+            pubk.to_str().unwrap(),
+            bdir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("0 failed"));
+
+    let sarif = dir.join("scan.sarif.json");
+    let ecs = dir.join("scan.ecs.json");
+    let out = Command::new(cli_bin())
+        .args([
+            "scan",
+            "--key",
+            pubk.to_str().unwrap(),
+            "--ecs",
+            ecs.to_str().unwrap(),
+            bs_shld.to_str().unwrap(),
+            cli_bin(),
+            sarif.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "scan failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fs::read_to_string(&sarif).unwrap().contains("2.1.0"));
+    assert!(fs::read_to_string(&ecs).unwrap().contains("8.11"));
+
     let bench_json = dir.join("bench_vs.json");
     let out = Command::new(cli_bin())
         .args([
             "bench-vs",
-            rel.join("ustate_goose_v3_ed25519.shld").to_str().unwrap(),
-            rel.join("benign_novelty_ed25519.shld").to_str().unwrap(),
-            rel.join("bytescope_elf_ed25519.shld").to_str().unwrap(),
+            "--key",
+            pubk.to_str().unwrap(),
+            goose_shld.to_str().unwrap(),
+            nov_shld.to_str().unwrap(),
+            bs_shld.to_str().unwrap(),
             bench_json.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(out.status.success(), "bench-vs failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "bench-vs failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let bj = fs::read_to_string(&bench_json).unwrap();
     assert!(bj.contains("\"shield_prime_hybrid_net_caught\": 5"));
     assert!(bj.contains("\"shield_prime_host_caught\": 6"));

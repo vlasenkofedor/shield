@@ -12,15 +12,18 @@ use std::time::Instant;
 
 use shield_auth::pq_wots::WotsKeypair;
 use shield_auth::{
-    build_ingest_signing_message, AuthEngine, DEFAULT_BOOTSTRAP_PASSWORD, DEFAULT_PBKDF2_ITERS,
+    build_ingest_signing_message, escape_json_str, try_random_bytes_16, try_random_bytes_32,
+    AuthEngine, DEFAULT_PBKDF2_ITERS,
 };
-use shield_bundle::{ed25519, hex_encode, pack_bundle, sha256, verify_bundle, SlotRegistry, SUPPORTED_SCHEMA};
+use shield_bundle::{
+    ed25519, hex_encode, pack_bundle, sha256, verify_bundle, SlotRegistry, SUPPORTED_SCHEMA,
+};
 use shield_bytescope::{inspect_structure, localize_hotspots, BinaryFormat, ByteScopeEngine};
 use shield_core::{EntityKind, EntityStore, EsdrRouter, RouteDecision, XorSieve};
 use shield_ingest::{parse_jsonl, parse_pcap, parse_zeek_tsv, ParsedFlow};
 use shield_policy::{
-    render_offline_dashboard_html_with_fleet, Allowlist, EvidenceBundle, MetricsSnapshot,
-    NodeIdentity, PolicyAction, PolicyEngine, Severity,
+    escape_json, render_offline_dashboard_html_with_fleet, Allowlist, EvidenceBundle,
+    MetricsSnapshot, NodeIdentity, PolicyAction, PolicyEngine, Severity,
 };
 use shield_rules::compiler::RulePack;
 use shield_rules::{
@@ -32,14 +35,54 @@ use shield_sensors_linux::{
 };
 use shield_ustate::{BenignNoveltyEngine, EntityRuntimeState, GooseMuStateEngine};
 
-/// Development Ed25519 seed for local offline signing; production air-gapped hosts embed only the 32B public key.
-const DEV_SIGNING_SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
-];
+fn require_key(opt: Option<[u8; 32]>, kind: &str) -> [u8; 32] {
+    opt.unwrap_or_else(|| {
+        eprintln!("Missing required --key <{kind}> (no default keys in production builds; generate with `shield-cli keygen`)");
+        process::exit(2);
+    })
+}
 
-fn dev_public_key() -> [u8; 32] {
-    ed25519::public_key_from_seed(&DEV_SIGNING_SEED)
+fn is_loopback_target(addr: &str) -> bool {
+    let clean = addr.strip_prefix("http://").unwrap_or(addr);
+    let host_port = clean.split('/').next().unwrap_or(clean);
+    let host = host_port
+        .rsplit_once(':')
+        .map_or(host_port, |(h, _)| h)
+        .trim_matches(|c| c == '[' || c == ']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 fn read_hex_key32(path: &str) -> [u8; 32] {
@@ -49,7 +92,10 @@ fn read_hex_key32(path: &str) -> [u8; 32] {
     });
     let clean = text.trim();
     if clean.len() != 64 {
-        eprintln!("Invalid 32-byte hex key length in {path} (expected 64 hex chars, got {})", clean.len());
+        eprintln!(
+            "Invalid 32-byte hex key length in {path} (expected 64 hex chars, got {})",
+            clean.len()
+        );
         process::exit(1);
     }
     let mut out = [0u8; 32];
@@ -99,23 +145,27 @@ fn load_rule_pack(path: &str, pk: &[u8; 32]) -> RulePack {
 }
 
 fn cmd_keygen(args: &[String]) {
-    use std::io::Read;
     if args.len() != 2 {
         eprintln!("Usage: shield-cli keygen <priv_seed.hex> <pub_key.hex>");
         process::exit(2);
     }
-    let mut seed = [0u8; 32];
-    let mut f = fs::File::open("/dev/urandom").expect("failed to open /dev/urandom");
-    f.read_exact(&mut seed).expect("failed to read 32 bytes entropy");
+    let seed = try_random_bytes_32().expect("CSPRNG /dev/urandom unavailable");
     let pk = ed25519::public_key_from_seed(&seed);
-    fs::write(&args[0], format!("{}\n", hex_encode(&seed))).expect("failed to write private seed");
+    write_secret_file(
+        std::path::Path::new(&args[0]),
+        &format!("{}\n", hex_encode(&seed)),
+    )
+    .expect("failed to write private seed (0600)");
     fs::write(&args[1], format!("{}\n", hex_encode(&pk))).expect("failed to write public key");
-    println!("[KEYGEN OK] seed={} pubkey={} (Ed25519 32B)", args[0], args[1]);
+    println!(
+        "[KEYGEN OK] seed={} (0600) pubkey={} (Ed25519 32B)",
+        args[0], args[1]
+    );
 }
 
 fn cmd_pack(args: &[String]) {
     let (opt_seed, rest) = strip_key_flag(args);
-    let seed = opt_seed.unwrap_or(DEV_SIGNING_SEED);
+    let seed = require_key(opt_seed, "priv_seed.hex");
     if rest.len() != 3 {
         eprintln!("Usage: shield-cli pack [--key <priv_seed.hex>] <input_file> <output.shld> <model_name>");
         process::exit(2);
@@ -151,7 +201,7 @@ fn cmd_verify(args: &[String]) {
         eprintln!("Failed to read {}: {}", rest[0], e);
         process::exit(1);
     });
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
+    let pk = require_key(opt_pk, "pub_key.hex");
     let verified = verify_bundle(&raw, &pk).unwrap_or_else(|e| {
         eprintln!("[VERIFY FAIL] {}: {}", rest[0], e);
         process::exit(1);
@@ -199,7 +249,11 @@ fn cmd_soak(args: &[String]) {
     let t_total = Instant::now();
     for ev in 0..num_events as u64 {
         let sample_this = (ev & 0x7F) == 0 && sample_lat_ns.len() < 10_000;
-        let t_ev = if sample_this { Some(Instant::now()) } else { None };
+        let t_ev = if sample_this {
+            Some(Instant::now())
+        } else {
+            None
+        };
 
         // Deterministic synthetic workload:
         // - Entity 0 produces an anomaly_storm (1% of events)
@@ -208,9 +262,19 @@ fn cmd_soak(args: &[String]) {
         let (entity_id, risk, novelty, gap) = if ev % 100 == 0 {
             (0u64, 0.92f32, 0.08f32, false)
         } else if ev % 200 == 1 {
-            ((ev % (num_entities as u64 - 1)) + 1, 0.88f32, 0.05f32, false)
+            (
+                (ev % (num_entities as u64 - 1)) + 1,
+                0.88f32,
+                0.05f32,
+                false,
+            )
         } else {
-            ((ev % (num_entities as u64 - 1)) + 1, 0.03f32, 0.002f32, false)
+            (
+                (ev % (num_entities as u64 - 1)) + 1,
+                0.03f32,
+                0.002f32,
+                false,
+            )
         };
 
         // 1. Score-Before-Update snapshot read
@@ -254,11 +318,14 @@ fn cmd_soak(args: &[String]) {
         telemetry_gap: false,
         graph_truncated: false,
         mitre_tags: vec![],
-        event_ids: vec!["ev-0".to_string(), "ev-100".to_string(), "ev-200".to_string()],
+        event_ids: vec![
+            "ev-0".to_string(),
+            "ev-100".to_string(),
+            "ev-200".to_string(),
+        ],
         artifact_offset: None,
         summary: format!(
-            "Anomaly storm suppressed ({} events) on entity 0; escalated={} across {} entities",
-            storm_suppressed, deep_escalated, num_entities
+            "Anomaly storm suppressed ({storm_suppressed} events) on entity 0; escalated={deep_escalated} across {num_entities} entities"
         ),
     };
     let action = policy.evaluate(&bundle);
@@ -271,36 +338,51 @@ fn cmd_soak(args: &[String]) {
     fs::write(sarif_path, &sarif).expect("failed to write SARIF");
 
     println!("=== SHIELD-Prime Rust Soak / Stress Benchmark ===");
-    println!("  Entities (SoA 256B): {} ({:.2} MiB SoA pool)", num_entities, (num_entities * 256) as f64 / (1024.0 * 1024.0));
-    println!("  Events processed:    {} in {:.3}s", num_events, elapsed_sec);
-    println!("  Throughput (1 core): {:.0} events/sec", throughput);
-    println!("  Latency p50/p95/p99: {}ns / {}ns / {}ns", p50_ns, p95_ns, p99_ns);
-    println!("  FAST only:           {} ({:.2}%)", fast_only, 100.0 * fast_only as f64 / num_events as f64);
-    println!("  DEEP escalated:      {} ({:.2}%)", deep_escalated, 100.0 * deep_escalated as f64 / num_events as f64);
-    println!("  Storm suppressed:    {}", storm_suppressed);
-    println!("  Slow quarantined:    {}", slow_quarantined);
-    println!("  Policy action:       {:?} (Observe/Alert-first verified)", action);
-    println!("  SARIF written:       {}", sarif_path);
+    println!(
+        "  Entities (SoA 256B): {} ({:.2} MiB SoA pool)",
+        num_entities,
+        (num_entities * 256) as f64 / (1024.0 * 1024.0)
+    );
+    println!("  Events processed:    {num_events} in {elapsed_sec:.3}s");
+    println!("  Throughput (1 core): {throughput:.0} events/sec");
+    println!("  Latency p50/p95/p99: {p50_ns}ns / {p95_ns}ns / {p99_ns}ns");
+    println!(
+        "  FAST only:           {} ({:.2}%)",
+        fast_only,
+        100.0 * fast_only as f64 / num_events as f64
+    );
+    println!(
+        "  DEEP escalated:      {} ({:.2}%)",
+        deep_escalated,
+        100.0 * deep_escalated as f64 / num_events as f64
+    );
+    println!("  Storm suppressed:    {storm_suppressed}");
+    println!("  Slow quarantined:    {slow_quarantined}");
+    println!("  Policy action:       {action:?} (Observe/Alert-first verified)");
+    println!("  SARIF written:       {sarif_path}");
 }
 
 fn cmd_infer(args: &[String]) {
-    if args.len() != 3 && args.len() != 4 {
-        eprintln!("Usage: shield-cli infer <goose.shld> <parity_vectors.bin> <out_sarif.json> [novelty.shld]");
+    let (opt_pk, rest) = strip_key_flag(args);
+    if rest.len() != 3 && rest.len() != 4 {
+        eprintln!("Usage: shield-cli infer --key <pub.hex> <goose.shld> <parity_vectors.bin> <out_sarif.json> [novelty.shld]");
         process::exit(2);
     }
-    let raw_bundle = fs::read(&args[0]).expect("failed to read .shld bundle");
-    let verified = verify_bundle(&raw_bundle, &dev_public_key()).expect("bundle verification failed");
-    let engine = GooseMuStateEngine::from_bytes(verified.payload()).expect("invalid native weights in .shld");
+    let pk = require_key(opt_pk, "pub.hex");
+    let raw_bundle = fs::read(&rest[0]).expect("failed to read .shld bundle");
+    let verified = verify_bundle(&raw_bundle, &pk).expect("bundle verification failed");
+    let engine = GooseMuStateEngine::from_bytes(verified.payload())
+        .expect("invalid native weights in .shld");
 
-    let novelty_eng = if args.len() == 4 {
-        let nr = fs::read(&args[3]).expect("failed to read novelty .shld");
-        let nv = verify_bundle(&nr, &dev_public_key()).expect("novelty .shld verify failed");
+    let novelty_eng = if rest.len() == 4 {
+        let nr = fs::read(&rest[3]).expect("failed to read novelty .shld");
+        let nv = verify_bundle(&nr, &pk).expect("novelty .shld verify failed");
         Some(BenignNoveltyEngine::from_bytes(nv.payload()).expect("invalid SHAE payload"))
     } else {
         None
     };
 
-    let raw_vec = fs::read(&args[1]).expect("failed to read parity_vectors.bin");
+    let raw_vec = fs::read(&rest[1]).expect("failed to read parity_vectors.bin");
     let n_seq = u32::from_le_bytes(raw_vec[0..4].try_into().unwrap()) as usize;
     let seq_len = u32::from_le_bytes(raw_vec[4..8].try_into().unwrap()) as usize;
     let dim = u32::from_le_bytes(raw_vec[8..12].try_into().unwrap()) as usize;
@@ -310,7 +392,9 @@ fn cmd_infer(args: &[String]) {
     let mut x_all = Vec::with_capacity(total_floats);
     for i in 0..total_floats {
         let off = 12 + i * 4;
-        x_all.push(f32::from_le_bytes(raw_vec[off..off + 4].try_into().unwrap()));
+        x_all.push(f32::from_le_bytes(
+            raw_vec[off..off + 4].try_into().unwrap(),
+        ));
     }
 
     let mut router = EsdrRouter::new(0.50, 0.45, 1000, 1337);
@@ -328,14 +412,19 @@ fn cmd_infer(args: &[String]) {
             let off = (s * seq_len + t) * dim;
             let x_arr: &[f32; 48] = x_all[off..off + 48].try_into().unwrap();
             let out = engine.step(x_arr, &mut st);
-            let nov_val = novelty_eng.as_ref().map(|ae| ae.score(x_arr)).unwrap_or(out.e_state);
+            let nov_val = novelty_eng
+                .as_ref()
+                .map(|ae| ae.score(x_arr))
+                .unwrap_or(out.e_state);
             max_prob = max_prob.max(out.risk_prob);
             max_estate = max_estate.max(nov_val);
             let ev_id = (s * seq_len + t) as u64;
-            if router.route(s as u64, ev_id, out.risk_prob, nov_val, false) == RouteDecision::EscalateDeep {
+            if router.route(s as u64, ev_id, out.risk_prob, nov_val, false)
+                == RouteDecision::EscalateDeep
+            {
                 escalated += 1;
                 if high_risk_ids.len() < 10 && out.risk_prob > 0.80 {
-                    high_risk_ids.push(format!("seq{}-t{}", s, t));
+                    high_risk_ids.push(format!("seq{s}-t{t}"));
                 }
             }
         }
@@ -391,19 +480,33 @@ fn cmd_infer(args: &[String]) {
         artifact_offset: None,
         summary: format!(
             "Live native Rust INT8 inference ({}): {} events, {} escalated, sink={:.1}",
-            verified.header().model_name, total_ev as u64, escalated, sink
+            verified.header().model_name,
+            total_ev as u64,
+            escalated,
+            sink
         ),
     };
     let action = policy.evaluate(&bundle);
-    fs::write(&args[2], bundle.to_sarif_json()).expect("failed to write SARIF");
+    fs::write(&rest[2], bundle.to_sarif_json()).expect("failed to write SARIF");
 
     println!("=== SHIELD-Prime Live Native Rust Neural Inference ===");
-    println!("  Verified .shld:       {} ({} bytes)", verified.header().model_name, verified.header().payload_len);
-    println!("  1-core NEON INT8:     {:.2} us/event (~{:.0} events/sec/core)", dt_us / total_ev, total_ev * 1_000_000.0 / dt_us);
-    println!("  8-core parallel INT8: {:.0} events/sec (real Goose-uCell v3!)", mc_ev_per_sec);
-    println!("  Escalated to DEEP:    {} / {} events", escalated, total_ev as u64);
-    println!("  Policy action:        {:?}", action);
-    println!("  SARIF written:        {}", args[2]);
+    println!(
+        "  Verified .shld:       {} ({} bytes)",
+        verified.header().model_name,
+        verified.header().payload_len
+    );
+    println!(
+        "  1-core NEON INT8:     {:.2} us/event (~{:.0} events/sec/core)",
+        dt_us / total_ev,
+        total_ev * 1_000_000.0 / dt_us
+    );
+    println!("  8-core parallel INT8: {mc_ev_per_sec:.0} events/sec (real Goose-uCell v3!)");
+    println!(
+        "  Escalated to DEEP:    {} / {} events",
+        escalated, total_ev as u64
+    );
+    println!("  Policy action:        {action:?}");
+    println!("  SARIF written:        {}", rest[2]);
 }
 
 fn cmd_scan(args: &[String]) {
@@ -414,7 +517,7 @@ fn cmd_scan(args: &[String]) {
         eprintln!("Usage: shield-cli scan [--key <pub.hex>] [--rules <yara.shld>] [--ecs <out.ecs.json>] <bytescope.shld> <target_binary_file> <out_sarif.json> [norm_sieve.shld]");
         process::exit(2);
     }
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
+    let pk = require_key(opt_pk, "pub_key.hex");
     let raw_bundle = fs::read(&rest[0]).expect("failed to read bytescope .shld");
     let verified = verify_bundle(&raw_bundle, &pk).expect("bytescope .shld verify failed");
     let engine = ByteScopeEngine::from_bytes(verified.payload()).expect("invalid SHBS payload");
@@ -454,7 +557,11 @@ fn cmd_scan(args: &[String]) {
             }
         }
     }
-    let sieve_ratio = if sieve_total > 0 { (sieve_hits as f64) / (sieve_total as f64) } else { 0.0 };
+    let sieve_ratio = if sieve_total > 0 {
+        (sieve_hits as f64) / (sieve_total as f64)
+    } else {
+        0.0
+    };
 
     // Stage 2: Native NEON INT8 ByteScope Neural Inspector
     let (score, entropy) = engine.scan_binary_bytes(&target_bytes);
@@ -472,14 +579,21 @@ fn cmd_scan(args: &[String]) {
         .or(Some(0));
     let dt_us = t0.elapsed().as_micros();
 
-    let severity = if score > 0.85 || struct_rep.writable_executable_segment || yara_hits.iter().any(|h| h.severity >= 4) {
+    let severity = if score > 0.85
+        || struct_rep.writable_executable_segment
+        || yara_hits.iter().any(|h| h.severity >= 4)
+    {
         Severity::High
     } else if score > 0.50 || !struct_rep.findings.is_empty() || !yara_hits.is_empty() {
         Severity::Medium
     } else {
         Severity::Info
     };
-    let mut mitre_tags: Vec<String> = struct_rep.findings.iter().map(|f| f.id.to_string()).collect();
+    let mut mitre_tags: Vec<String> = struct_rep
+        .findings
+        .iter()
+        .map(|f| f.id.to_string())
+        .collect();
     for yh in &yara_hits {
         if !yh.mitre.is_empty() && !mitre_tags.iter().any(|t| t == &yh.mitre) {
             mitre_tags.push(yh.mitre.clone());
@@ -511,36 +625,63 @@ fn cmd_scan(args: &[String]) {
         fs::write(ecs_path, bundle.to_ecs_json()).expect("failed to write ECS JSON");
     }
     println!("=== SHIELD-ByteScope 3-Stage Native Rust Binary Scan ===");
-    println!("  Target file:     {} ({:?}, {} bytes, sections={})", rest[1], struct_rep.format, target_bytes.len(), struct_rep.section_count);
-    println!("  Stage 0 Struct:  {} capability indicators (W+X={}, packed={})", struct_rep.findings.len(), struct_rep.writable_executable_segment, struct_rep.packed_likely);
+    println!(
+        "  Target file:     {} ({:?}, {} bytes, sections={})",
+        rest[1],
+        struct_rep.format,
+        target_bytes.len(),
+        struct_rep.section_count
+    );
+    println!(
+        "  Stage 0 Struct:  {} capability indicators (W+X={}, packed={})",
+        struct_rep.findings.len(),
+        struct_rep.writable_executable_segment,
+        struct_rep.packed_likely
+    );
     if !yara_hits.is_empty() {
-        println!("  External YARA:   {} hits (first={} @ 0x{:x})", yara_hits.len(), yara_hits[0].rule_id, yara_hits[0].first_offset);
+        println!(
+            "  External YARA:   {} hits (first={} @ 0x{:x})",
+            yara_hits.len(),
+            yara_hits[0].rule_id,
+            yara_hits[0].first_offset
+        );
     }
     if let Some(ref s) = sieve {
-        println!("  Stage 1 Xor8:    {} slots ({:.2} MiB), checked {} chunks", s.slot_count(), s.slot_count() as f64 / (1024.0 * 1024.0), sieve_total);
+        println!(
+            "  Stage 1 Xor8:    {} slots ({:.2} MiB), checked {} chunks",
+            s.slot_count(),
+            s.slot_count() as f64 / (1024.0 * 1024.0),
+            sieve_total
+        );
     }
-    println!("  File entropy:    {:.3} bits/byte", entropy);
-    println!("  Stage 2 Neural:  score={:.4} (severity={:?}, action={:?})", score, severity, action);
+    println!("  File entropy:    {entropy:.3} bits/byte");
+    println!("  Stage 2 Neural:  score={score:.4} (severity={severity:?}, action={action:?})");
     for h in &hotspots {
-        println!("  Stage 3 Hotspot: offset=0x{:x} len={} entropy={:.2} reason={}", h.offset, h.len, h.entropy, h.reason);
+        println!(
+            "  Stage 3 Hotspot: offset=0x{:x} len={} entropy={:.2} reason={}",
+            h.offset, h.len, h.entropy, h.reason
+        );
     }
-    println!("  Total scan time: {} us", dt_us);
+    println!("  Total scan time: {dt_us} us");
     println!("  CEF preview:     {}", bundle.to_cef_line());
     println!("  SARIF written:   {}", rest[2]);
 }
 
 fn cmd_monitor(args: &[String]) {
-    if args.len() != 3 {
-        eprintln!("Usage: shield-cli monitor <goose.shld> <novelty.shld> <out_sarif.json>");
+    let (opt_pk, rest) = strip_key_flag(args);
+    if rest.len() != 3 {
+        eprintln!("Usage: shield-cli monitor --key <pub.hex> <goose.shld> <novelty.shld> <out_sarif.json>");
         process::exit(2);
     }
-    let g_raw = fs::read(&args[0]).expect("failed to read goose .shld");
-    let g_ver = verify_bundle(&g_raw, &dev_public_key()).expect("goose .shld verify failed");
+    let pk = require_key(opt_pk, "pub.hex");
+    let g_raw = fs::read(&rest[0]).expect("failed to read goose .shld");
+    let g_ver = verify_bundle(&g_raw, &pk).expect("goose .shld verify failed");
     let goose = GooseMuStateEngine::from_bytes(g_ver.payload()).expect("invalid goose payload");
 
-    let n_raw = fs::read(&args[1]).expect("failed to read novelty .shld");
-    let n_ver = verify_bundle(&n_raw, &dev_public_key()).expect("novelty .shld verify failed");
-    let novelty_eng = BenignNoveltyEngine::from_bytes(n_ver.payload()).expect("invalid novelty payload");
+    let n_raw = fs::read(&rest[1]).expect("failed to read novelty .shld");
+    let n_ver = verify_bundle(&n_raw, &pk).expect("novelty .shld verify failed");
+    let novelty_eng =
+        BenignNoveltyEngine::from_bytes(n_ver.payload()).expect("invalid novelty payload");
 
     // Collect live OS process telemetry (pure std::process::Command, works on macOS & Linux)
     let ps_out = std::process::Command::new("ps")
@@ -555,7 +696,8 @@ fn cmd_monitor(args: &[String]) {
     let mut mitre_set: Vec<String> = Vec::new();
     let mut router = EsdrRouter::new(0.50, 0.45, 50, 1337);
     let mut policy = PolicyEngine::default();
-    let mut rt_states: std::collections::HashMap<u64, EntityRuntimeState> = std::collections::HashMap::new();
+    let mut rt_states: std::collections::HashMap<u64, EntityRuntimeState> =
+        std::collections::HashMap::new();
 
     let mut processed = 0u64;
     let mut escalated = 0u64;
@@ -625,10 +767,17 @@ fn cmd_monitor(args: &[String]) {
         max_nov = max_nov.max(nov);
         processed += 1;
 
-        if router.route(pid, line_idx as u64, out.risk_prob, nov, !rule_hits.is_empty()) == RouteDecision::EscalateDeep {
+        if router.route(
+            pid,
+            line_idx as u64,
+            out.risk_prob,
+            nov,
+            !rule_hits.is_empty(),
+        ) == RouteDecision::EscalateDeep
+        {
             escalated += 1;
             if flagged.len() < 8 {
-                flagged.push(format!("proc-slot-{}", line_idx));
+                flagged.push(format!("proc-slot-{line_idx}"));
             }
         }
     }
@@ -636,9 +785,17 @@ fn cmd_monitor(args: &[String]) {
 
     let bundle = EvidenceBundle {
         incident_id: "SHLD-LIVE-HOST-0001".to_string(),
-        model_version: format!("{}+{}", g_ver.header().model_name, n_ver.header().model_name),
+        model_version: format!(
+            "{}+{}",
+            g_ver.header().model_name,
+            n_ver.header().model_name
+        ),
         schema_version: SUPPORTED_SCHEMA.to_string(),
-        severity: if rule_hit_count > 0 || max_risk > 0.85 { Severity::Medium } else { Severity::Info },
+        severity: if rule_hit_count > 0 || max_risk > 0.85 {
+            Severity::Medium
+        } else {
+            Severity::Info
+        },
         confidence: max_risk,
         novelty: max_nov.min(1.0),
         evidence_quality: 0.75, // Host-only snapshot (network sensor not attached)
@@ -649,20 +806,23 @@ fn cmd_monitor(args: &[String]) {
         event_ids: flagged,
         artifact_offset: None,
         summary: format!(
-            "Live OS hybrid monitor: {} procs, {} Tier-0 hits, {} ESDR escalated in {}us",
-            processed, rule_hit_count, escalated, dt_us
+            "Live OS hybrid monitor: {processed} procs, {rule_hit_count} Tier-0 hits, {escalated} ESDR escalated in {dt_us}us"
         ),
     };
     let action = policy.evaluate(&bundle);
-    fs::write(&args[2], bundle.to_sarif_json()).expect("failed to write live SARIF");
+    fs::write(&rest[2], bundle.to_sarif_json()).expect("failed to write live SARIF");
     println!("=== SHIELD-Prime Live Hybrid Host Monitor (Tier-0 Rules + Tier-1 Neural) ===");
-    println!("  Active OS processes: {}", processed);
-    println!("  Tier-0 rule hits:    {}", rule_hit_count);
-    println!("  Hybrid time:         {} us ({:.1} us/process)", dt_us, dt_us as f64 / (processed.max(1) as f64));
-    println!("  ESDR escalated:      {} / {}", escalated, processed);
-    println!("  Policy action:       {:?} (Observe/Alert-first)", action);
+    println!("  Active OS processes: {processed}");
+    println!("  Tier-0 rule hits:    {rule_hit_count}");
+    println!(
+        "  Hybrid time:         {} us ({:.1} us/process)",
+        dt_us,
+        dt_us as f64 / (processed.max(1) as f64)
+    );
+    println!("  ESDR escalated:      {escalated} / {processed}");
+    println!("  Policy action:       {action:?} (Observe/Alert-first)");
     println!("  ECS preview:         {}", bundle.to_ecs_json());
-    println!("  SARIF written:       {}", args[2]);
+    println!("  SARIF written:       {}", rest[2]);
 }
 
 fn cmd_scan_dir(args: &[String]) {
@@ -673,7 +833,7 @@ fn cmd_scan_dir(args: &[String]) {
         eprintln!("Usage: shield-cli scan-dir [--key <pub.hex>] [--rules <yara.shld>] [--ecs <out.ecs.json>] <bytescope.shld> <target_dir> <out_sarif.json> [norm_sieve.shld]");
         process::exit(2);
     }
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
+    let pk = require_key(opt_pk, "pub_key.hex");
     let raw_bundle = fs::read(&rest[0]).expect("failed to read bytescope .shld");
     let verified = verify_bundle(&raw_bundle, &pk).expect("bytescope .shld verify failed");
     let engine = ByteScopeEngine::from_bytes(verified.payload()).expect("invalid SHBS payload");
@@ -808,11 +968,11 @@ fn cmd_scan_dir(args: &[String]) {
     }
     println!("=== SHIELD-ByteScope Supply-Chain Directory Gate ===");
     println!("  Target dir:       {}", rest[1]);
-    println!("  Executables:      {} ({} bytes)", files_scanned, total_bytes);
-    println!("  Cap indicators:   {}", total_caps);
-    println!("  Ext YARA hits:    {}", total_yara_hits);
-    println!("  Max risk score:   {:.4} (severity={:?}, action={:?})", max_score, severity, action);
-    println!("  Elapsed:          {:.2} ms", dt_ms);
+    println!("  Executables:      {files_scanned} ({total_bytes} bytes)");
+    println!("  Cap indicators:   {total_caps}");
+    println!("  Ext YARA hits:    {total_yara_hits}");
+    println!("  Max risk score:   {max_score:.4} (severity={severity:?}, action={action:?})");
+    println!("  Elapsed:          {dt_ms:.2} ms");
     println!("  SARIF written:    {}", rest[2]);
 }
 
@@ -824,7 +984,7 @@ fn cmd_replay_stream(args: &[String]) {
         eprintln!("Usage: shield-cli replay-stream [--key <pub.hex>] [--rules <rules.shld>] [--ecs <out.ecs.json>] <pcap|zeek|jsonl> <input_file> <goose.shld> <novelty.shld> <out_sarif.json>");
         process::exit(2);
     }
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
+    let pk = require_key(opt_pk, "pub_key.hex");
     let ext_rules = opt_rules.as_deref().map(|p| load_rule_pack(p, &pk));
     let fmt = rest[0].as_str();
     let flows: Vec<ParsedFlow> = match fmt {
@@ -852,11 +1012,13 @@ fn cmd_replay_stream(args: &[String]) {
 
     let n_raw = fs::read(&rest[3]).expect("failed to read novelty .shld");
     let n_ver = verify_bundle(&n_raw, &pk).expect("novelty .shld verify failed");
-    let novelty_eng = BenignNoveltyEngine::from_bytes(n_ver.payload()).expect("invalid novelty payload");
+    let novelty_eng =
+        BenignNoveltyEngine::from_bytes(n_ver.payload()).expect("invalid novelty payload");
 
     let mut rules = Tier0RuleEngine::default();
     let mut router = EsdrRouter::new(0.50, 0.45, 50, 1337);
-    let mut states: std::collections::HashMap<u64, EntityRuntimeState> = std::collections::HashMap::new();
+    let mut states: std::collections::HashMap<u64, EntityRuntimeState> =
+        std::collections::HashMap::new();
     let mut hits = Vec::new();
     let mut ext_hits = Vec::new();
     let mut mitre_tags: Vec<String> = Vec::new();
@@ -911,8 +1073,13 @@ fn cmd_replay_stream(args: &[String]) {
         let nov = novelty_eng.score(&x);
         max_risk = max_risk.max(out.risk_prob);
         max_nov = max_nov.max(nov);
-        if router.route(fl.subject_id, idx as u64, out.risk_prob, nov, !hits.is_empty() || !ext_hits.is_empty())
-            == RouteDecision::EscalateDeep
+        if router.route(
+            fl.subject_id,
+            idx as u64,
+            out.risk_prob,
+            nov,
+            !hits.is_empty() || !ext_hits.is_empty(),
+        ) == RouteDecision::EscalateDeep
         {
             escalated += 1;
         }
@@ -949,11 +1116,11 @@ fn cmd_replay_stream(args: &[String]) {
     }
     println!("=== SHIELD-Prime Hybrid Stream Replay ({fmt}) ===");
     println!("  Flows parsed:      {}", flows.len());
-    println!("  Tier-0 alert flows: {}", rule_hit_events);
-    println!("  Ext rule hits:     {}", ext_rule_hits);
-    println!("  ESDR escalated:    {}", escalated);
-    println!("  Elapsed:           {} us", dt_us);
-    println!("  Policy action:     {:?}", action);
+    println!("  Tier-0 alert flows: {rule_hit_events}");
+    println!("  Ext rule hits:     {ext_rule_hits}");
+    println!("  ESDR escalated:    {escalated}");
+    println!("  Elapsed:           {dt_us} us");
+    println!("  Policy action:     {action:?}");
     println!("  ECS preview:       {}", bundle.to_ecs_json());
     println!("  SARIF written:     {}", rest[4]);
 }
@@ -961,14 +1128,17 @@ fn cmd_replay_stream(args: &[String]) {
 /// Deterministic head-to-head adversarial capability suite measuring:
 /// Tier-0 network+host, Encrypted C2 beacon, LotL, W+X/packed binary, and Zero-Day novelty.
 fn cmd_bench_vs(args: &[String]) {
-    if args.len() != 4 {
-        eprintln!("Usage: shield-cli bench-vs <goose.shld> <novelty.shld> <bytescope.shld> <out_report.json>");
+    let (opt_pk, rest) = strip_key_flag(args);
+    if rest.len() != 4 {
+        eprintln!("Usage: shield-cli bench-vs --key <pub.hex> <goose.shld> <novelty.shld> <bytescope.shld> <out_report.json>");
         process::exit(2);
     }
-    let pk = dev_public_key();
-    let g_ver = verify_bundle(&fs::read(&args[0]).expect("read goose"), &pk).expect("verify goose");
-    let n_ver = verify_bundle(&fs::read(&args[1]).expect("read novelty"), &pk).expect("verify novelty");
-    let b_ver = verify_bundle(&fs::read(&args[2]).expect("read bytescope"), &pk).expect("verify bytescope");
+    let pk = require_key(opt_pk, "pub.hex");
+    let g_ver = verify_bundle(&fs::read(&rest[0]).expect("read goose"), &pk).expect("verify goose");
+    let n_ver =
+        verify_bundle(&fs::read(&rest[1]).expect("read novelty"), &pk).expect("verify novelty");
+    let b_ver =
+        verify_bundle(&fs::read(&rest[2]).expect("read bytescope"), &pk).expect("verify bytescope");
     let goose = GooseMuStateEngine::from_bytes(g_ver.payload()).expect("goose");
     let novelty = BenignNoveltyEngine::from_bytes(n_ver.payload()).expect("novelty");
     let bytescope = ByteScopeEngine::from_bytes(b_ver.payload()).expect("bytescope");
@@ -1170,7 +1340,9 @@ fn cmd_bench_vs(args: &[String]) {
     let mut packed = vec![0u8; 8192];
     let mut rng: u64 = 0x1234_5678_9abc_def0;
     for b in &mut packed {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         *b = (rng >> 33) as u8;
     }
 
@@ -1178,7 +1350,8 @@ fn cmd_bench_vs(args: &[String]) {
     let r_pk = inspect_structure(&packed);
     let (s_pk, _) = bytescope.scan_binary_bytes(&packed);
 
-    let bin_caught = usize::from(r_wx.writable_executable_segment) + usize::from(r_pk.packed_likely || s_pk > 0.5);
+    let bin_caught = usize::from(r_wx.writable_executable_segment)
+        + usize::from(r_pk.packed_likely || s_pk > 0.5);
 
     // Measure pure Tier-0 rule latency on 100k host events
     let t_r = Instant::now();
@@ -1215,13 +1388,13 @@ fn cmd_bench_vs(args: &[String]) {
         nov,
         s_pk,
     );
-    fs::write(&args[3], &json).expect("write bench json");
+    fs::write(&rest[3], &json).expect("write bench json");
     println!("{json}");
 }
 
 fn cmd_compile_rules(args: &[String]) {
     let (opt_seed, rest) = strip_key_flag(args);
-    let seed = opt_seed.unwrap_or(DEV_SIGNING_SEED);
+    let seed = require_key(opt_seed, "priv_seed.hex");
     if rest.len() != 4 {
         eprintln!("Usage: shield-cli compile-rules [--key <priv_seed.hex>] <yara|sigma|suricata> <input_file> <output.shld> <pack_name>");
         process::exit(2);
@@ -1255,8 +1428,9 @@ fn cmd_scan_rules(args: &[String]) {
         eprintln!("Usage: shield-cli scan-rules [--key <pub_key.hex>] <rules.shld> <bytes|log|payload> <target_file>");
         process::exit(2);
     }
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
-    let ver = verify_bundle(&fs::read(&rest[0]).expect("read rules.shld"), &pk).expect("verify rules.shld");
+    let pk = require_key(opt_pk, "pub_key.hex");
+    let ver = verify_bundle(&fs::read(&rest[0]).expect("read rules.shld"), &pk)
+        .expect("verify rules.shld");
     let pack = RulePack::from_bytes(ver.payload()).expect("invalid SHRL payload");
     let mut hits = Vec::new();
     match rest[1].as_str() {
@@ -1279,9 +1453,17 @@ fn cmd_scan_rules(args: &[String]) {
             process::exit(2);
         }
     }
-    println!("[SCAN-RULES] {} rules checked against {} -> {} hits", pack.rules.len(), rest[2], hits.len());
+    println!(
+        "[SCAN-RULES] {} rules checked against {} -> {} hits",
+        pack.rules.len(),
+        rest[2],
+        hits.len()
+    );
     for h in &hits {
-        println!("  - rule={} mitre={} sev={} offset={}", h.rule_id, h.mitre, h.severity, h.first_offset);
+        println!(
+            "  - rule={} mitre={} sev={} offset={}",
+            h.rule_id, h.mitre, h.severity, h.first_offset
+        );
     }
 }
 
@@ -1289,10 +1471,12 @@ fn cmd_replay_audit(args: &[String]) {
     let (opt_pk, rest) = strip_key_flag(args);
     let (opt_rules, rest) = strip_named_flag(&rest, "--rules");
     if rest.len() != 1 {
-        eprintln!("Usage: shield-cli replay-audit [--key <pub.hex>] [--rules <sigma.shld>] <audit.log>");
+        eprintln!(
+            "Usage: shield-cli replay-audit [--key <pub.hex>] [--rules <sigma.shld>] <audit.log>"
+        );
         process::exit(2);
     }
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
+    let pk = require_key(opt_pk, "pub_key.hex");
     let ext_rules = opt_rules.as_deref().map(|p| load_rule_pack(p, &pk));
     let text = fs::read_to_string(&rest[0]).expect("read audit log");
     let mut ring = BoundedTelemetryRing::with_capacity(1024);
@@ -1312,7 +1496,14 @@ fn cmd_replay_audit(args: &[String]) {
         }
     }
     while let Some(ev) = ring.pop() {
-        if let SensorEvent::ProcessExec { comm, exe_path, uid, euid, .. } = ev {
+        if let SensorEvent::ProcessExec {
+            comm,
+            exe_path,
+            uid,
+            euid,
+            ..
+        } = ev
+        {
             hits.clear();
             engine.evaluate_host(
                 &HostEventObservation {
@@ -1332,7 +1523,11 @@ fn cmd_replay_audit(args: &[String]) {
     }
     println!(
         "[AUDIT REPLAY] seen={} dropped={} gap={} tier0_hits={} sigma_hits={}",
-        ring.health.events_seen, ring.health.events_dropped, ring.health.telemetry_gap, total_hits, sigma_hits
+        ring.health.events_seen,
+        ring.health.events_dropped,
+        ring.health.telemetry_gap,
+        total_hits,
+        sigma_hits
     );
 }
 
@@ -1342,7 +1537,7 @@ fn cmd_doctor(args: &[String]) {
         eprintln!("Usage: shield-cli doctor [--key <pub.hex>] <bundles_dir>");
         process::exit(2);
     }
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
+    let pk = require_key(opt_pk, "pub_key.hex");
     let mut verified_v3 = 0usize;
     let mut failed_v3 = 0usize;
     if let Ok(entries) = fs::read_dir(&rest[0]) {
@@ -1354,7 +1549,11 @@ fn cmd_doctor(args: &[String]) {
                 match fs::read(&p).ok().and_then(|b| verify_bundle(&b, &pk).ok()) {
                     Some(v) => {
                         verified_v3 += 1;
-                        println!("  [OK]   {name} (model={}, payload={}B)", v.header().model_name, v.header().payload_len);
+                        println!(
+                            "  [OK]   {name} (model={}, payload={}B)",
+                            v.header().model_name,
+                            v.header().payload_len
+                        );
                     }
                     None => {
                         failed_v3 += 1;
@@ -1368,11 +1567,15 @@ fn cmd_doctor(args: &[String]) {
     let auditd = std::path::Path::new("/var/log/audit/audit.log").exists();
     let proc_stat = std::path::Path::new("/proc/stat").exists();
     println!("=== SHIELD-Prime System Doctor ===");
-    println!("  OS / Arch:         {} / {}", std::env::consts::OS, std::env::consts::ARCH);
-    println!("  Ed25519 v3 bundles: {} verified, {} failed", verified_v3, failed_v3);
-    println!("  Linux CO-RE BTF:   {} (/sys/kernel/btf/vmlinux)", btf);
-    println!("  auditd log:        {} (/var/log/audit/audit.log)", auditd);
-    println!("  /proc/stat:        {}", proc_stat);
+    println!(
+        "  OS / Arch:         {} / {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("  Ed25519 v3 bundles: {verified_v3} verified, {failed_v3} failed");
+    println!("  Linux CO-RE BTF:   {btf} (/sys/kernel/btf/vmlinux)");
+    println!("  auditd log:        {auditd} (/var/log/audit/audit.log)");
+    println!("  /proc/stat:        {proc_stat}");
     if failed_v3 > 0 {
         process::exit(1);
     }
@@ -1380,7 +1583,7 @@ fn cmd_doctor(args: &[String]) {
 
 fn cmd_merge_rules(args: &[String]) {
     let (opt_seed, rest) = strip_key_flag(args);
-    let seed = opt_seed.unwrap_or(DEV_SIGNING_SEED);
+    let seed = require_key(opt_seed, "priv_seed.hex");
     let pk = ed25519::public_key_from_seed(&seed);
     if rest.len() < 3 {
         eprintln!("Usage: shield-cli merge-rules [--key <priv_seed.hex>] <out.shld> <pack_name> <in1.shld> [in2.shld ...]");
@@ -1422,37 +1625,66 @@ fn load_allowlist(path: Option<&str>) -> Allowlist {
         .unwrap_or_default()
 }
 
-fn post_json_to_hub(addr: &str, node_id: &str, node_seed: Option<&[u8; 32]>, json_body: &str) {
+fn post_json_to_hub(
+    addr: &str,
+    node_id: &str,
+    node_seed: Option<&[u8; 32]>,
+    json_body: &str,
+    allow_insecure_http: bool,
+) -> bool {
     use std::io::{Read, Write};
+    if !allow_insecure_http && !is_loopback_target(addr) {
+        eprintln!("[SHIP BLOCKED] Refusing plaintext HTTP to non-loopback hub '{addr}' (use SSH reverse tunnel / loopback or pass --allow-insecure-http)");
+        return false;
+    }
+    let Some(seed) = node_seed else {
+        eprintln!("[SHIP BLOCKED] Missing --node-keys for signed ingest");
+        return false;
+    };
     let clean = addr.strip_prefix("http://").unwrap_or(addr);
     let host_port = clean.split('/').next().unwrap_or(clean);
-    if let Ok(mut stream) = std::net::TcpStream::connect(host_port) {
-        let mut extra_hdrs = String::new();
-        if let Some(seed) = node_seed {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let mut nonce = [0u8; 16];
-            if let Ok(mut f) = fs::File::open("/dev/urandom") {
-                let _ = f.read_exact(&mut nonce);
-            }
-            let nonce_hex = hex_encode(&nonce);
-            let msg = build_ingest_signing_message(ts, &nonce_hex, json_body.as_bytes());
-            let sig = ed25519::sign(seed, &msg);
-            extra_hdrs = format!(
-                "X-Shield-Node-Id: {node_id}\r\nX-Shield-Timestamp: {ts}\r\nX-Shield-Nonce: {nonce_hex}\r\nX-Shield-Signature: {}\r\n",
-                hex_encode(&sig)
-            );
-        }
+    let timeout = std::time::Duration::from_secs(5);
+
+    for attempt in 0..3u64 {
+        let Ok(nonce) = try_random_bytes_16() else {
+            eprintln!("[SHIP ERROR] CSPRNG /dev/urandom unavailable");
+            return false;
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let nonce_hex = hex_encode(&nonce);
+        let msg = build_ingest_signing_message(ts, &nonce_hex, json_body.as_bytes());
+        let sig = ed25519::sign(seed, &msg);
         let req = format!(
-            "POST /api/ingest HTTP/1.1\r\nHost: {host_port}\r\n{extra_hdrs}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /api/ingest HTTP/1.1\r\nHost: {host_port}\r\nX-Shield-Node-Id: {node_id}\r\nX-Shield-Timestamp: {ts}\r\nX-Shield-Nonce: {nonce_hex}\r\nX-Shield-Signature: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            hex_encode(&sig),
             json_body.len(),
             json_body
         );
-        let _ = stream.write_all(req.as_bytes());
-        let _ = stream.flush();
+        if let Ok(mut stream) = std::net::TcpStream::connect(host_port) {
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            if stream.write_all(req.as_bytes()).is_ok() && stream.flush().is_ok() {
+                let mut resp_buf = [0u8; 256];
+                if let Ok(n) = stream.read(&mut resp_buf) {
+                    let head = String::from_utf8_lossy(&resp_buf[..n]);
+                    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+                        return true;
+                    }
+                    // Do not retry permanent 4xx rejections (revoked, mismatch, bad sig)
+                    if head.contains(" 401 ") || head.contains(" 403 ") || head.contains(" 400 ") {
+                        return false;
+                    }
+                }
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(250 * (attempt + 1)));
+        }
     }
+    false
 }
 
 struct LiveLinuxState {
@@ -1525,7 +1757,10 @@ fn fmt_ipv4(ip: [u8; 4]) -> String {
 }
 
 fn is_suspicious_port(port: u16) -> bool {
-    matches!(port, 4444 | 1337 | 6667 | 6697 | 9001 | 31337 | 5555 | 12345)
+    matches!(
+        port,
+        4444 | 1337 | 6667 | 6697 | 9001 | 31337 | 5555 | 12345
+    )
 }
 
 fn poll_live_linux_events(
@@ -1543,13 +1778,16 @@ fn poll_live_linux_events(
     const MAX_INFO_PER_CYCLE: usize = 10;
 
     // 1. Live /proc process scan
-    let mut current_pids: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+    let mut current_pids: std::collections::HashSet<(u32, String)> =
+        std::collections::HashSet::new();
     let mut pid_comm_map: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     let mut parsed_procs: Vec<(u32, String, u32)> = Vec::new();
     if let Ok(entries) = fs::read_dir("/proc") {
         for e in entries.flatten() {
             let fname = e.file_name();
-            let Some(name_str) = fname.to_str() else { continue };
+            let Some(name_str) = fname.to_str() else {
+                continue;
+            };
             if !name_str.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
@@ -1579,7 +1817,10 @@ fn poll_live_linux_events(
             .unwrap_or_default();
         let cmdline_raw = fs::read(format!("/proc/{pid}/cmdline"))
             .map(|b| {
-                let s: Vec<u8> = b.into_iter().map(|c| if c == 0 { b' ' } else { c }).collect();
+                let s: Vec<u8> = b
+                    .into_iter()
+                    .map(|c| if c == 0 { b' ' } else { c })
+                    .collect();
                 String::from_utf8_lossy(&s).into_owned()
             })
             .unwrap_or_default();
@@ -1622,7 +1863,9 @@ fn poll_live_linux_events(
             || exe_clean.contains("(deleted)");
         let priv_jump = uid != 0 && euid == 0;
 
-        let sev = if t0_hits.iter().any(|h| matches!(h.severity, shield_rules::RuleSeverity::Critical))
+        let sev = if t0_hits
+            .iter()
+            .any(|h| matches!(h.severity, shield_rules::RuleSeverity::Critical))
             || ext_hits.iter().any(|h| h.severity >= 4)
             || exe_clean.starts_with("/dev/shm/")
         {
@@ -1692,17 +1935,24 @@ fn poll_live_linux_events(
                 euid,
                 sanitize_telemetry_str(comm, 40),
                 sanitize_telemetry_str(parent_comm, 40),
-                if exe_clean.is_empty() { "n/a" } else { &exe_clean },
+                if exe_clean.is_empty() {
+                    "n/a"
+                } else {
+                    &exe_clean
+                },
                 if cmdline.is_empty() { comm } else { &cmdline }
             ),
         });
     }
 
     // 2. Live /proc/net/tcp socket monitor (LISTEN + non-loopback ESTABLISHED)
-    let mut current_sockets: std::collections::HashSet<TcpSocketEntry> = std::collections::HashSet::new();
+    let mut current_sockets: std::collections::HashSet<TcpSocketEntry> =
+        std::collections::HashSet::new();
     if let Ok(text) = fs::read_to_string("/proc/net/tcp") {
         for line in text.lines() {
-            let Some(sock) = parse_proc_net_tcp_line(line) else { continue };
+            let Some(sock) = parse_proc_net_tcp_line(line) else {
+                continue;
+            };
             if sock.state != 0x01 && sock.state != 0x0A {
                 continue;
             }
@@ -1725,7 +1975,11 @@ fn poll_live_linux_events(
                 }
                 info_emitted += 1;
             }
-            let kind_lbl = if sock.state == 0x0A { "NET LISTEN" } else { "NET ESTAB" };
+            let kind_lbl = if sock.state == 0x0A {
+                "NET LISTEN"
+            } else {
+                "NET ESTAB"
+            };
             let mut mitre_tags = vec!["LIVE:NET".to_string()];
             if susp {
                 mitre_tags.push("T1571".to_string());
@@ -1762,7 +2016,9 @@ fn poll_live_linux_events(
     // 3. Live log tailer (/var/log/auth.log, /var/log/audit/audit.log, or --tail-log)
     let log_paths: Vec<String> = state.log_offsets.keys().cloned().collect();
     for path in log_paths {
-        let Ok(mut f) = fs::File::open(&path) else { continue };
+        let Ok(mut f) = fs::File::open(&path) else {
+            continue;
+        };
         let Ok(md) = f.metadata() else { continue };
         let len = md.len();
         let prev = *state.log_offsets.get(&path).unwrap_or(&0);
@@ -1787,8 +2043,12 @@ fn poll_live_linux_events(
                     !allowlist.check_rule(&h.rule_id)
                 });
             }
-            let auth_fail = line.contains("Failed password") || line.contains("Invalid user") || line.contains("authentication failure");
-            let auth_ok = line.contains("Accepted publickey") || line.contains("Accepted password") || line.contains("sudo:");
+            let auth_fail = line.contains("Failed password")
+                || line.contains("Invalid user")
+                || line.contains("authentication failure");
+            let auth_ok = line.contains("Accepted publickey")
+                || line.contains("Accepted password")
+                || line.contains("sudo:");
             let audit_exec = parse_audit_syscall_line(line).is_some();
             if ext_hits.is_empty() && !auth_fail && !auth_ok && !audit_exec {
                 continue;
@@ -1900,15 +2160,18 @@ fn cmd_watch(args: &[String]) {
     let (live_linux, rest) = has_flag(&rest, "--live-linux");
     let (strict, rest) = has_flag(&rest, "--strict");
     let (auth_enabled, rest) = has_flag(&rest, "--auth");
+    let (tls_terminated, rest) = has_flag(&rest, "--tls-terminated");
+    let (allow_insecure_http, rest) = has_flag(&rest, "--allow-insecure-http");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch [--auth] [--live-linux] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch --key <pub.hex> [--auth] [--tls-terminated] [--allow-insecure-http] [--live-linux] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
         process::exit(2);
     }
     let node_seed = opt_node_keys
         .as_deref()
         .map(|d| read_hex_key32(&format!("{d}/node.ed25519.seed")));
-    let pk = opt_pk.unwrap_or_else(dev_public_key);
-    let verified = verify_bundle(&fs::read(&rest[0]).expect("read bytescope .shld"), &pk).expect("verify bytescope .shld");
+    let pk = require_key(opt_pk, "pub_key.hex");
+    let verified = verify_bundle(&fs::read(&rest[0]).expect("read bytescope .shld"), &pk)
+        .expect("verify bytescope .shld");
     let engine = ByteScopeEngine::from_bytes(verified.payload()).expect("invalid SHBS");
     let ext_rules = opt_rules.as_deref().map(|p| load_rule_pack(p, &pk));
     let max_cycles: usize = opt_cycles.and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -1927,36 +2190,48 @@ fn cmd_watch(args: &[String]) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let (auth, boot_pw) = if std::env::var("SHIELD_RANDOM_BOOTSTRAP").is_ok() {
-                AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now)
+            let (auth, opt_boot_pw) = AuthEngine::load_or_bootstrap(out_dir, DEFAULT_PBKDF2_ITERS, now)
+                .expect("load or initialize persisted auth state");
+            if let Some(_pw) = opt_boot_pw {
+                println!(
+                    "[WATCH AUTH] First-run admin bootstrap secret written to {}/bootstrap.secret (0600); rotate on first login",
+                    out_dir.display()
+                );
             } else {
-                (
-                    AuthEngine::bootstrap_with_password(DEFAULT_PBKDF2_ITERS, DEFAULT_BOOTSTRAP_PASSWORD, now),
-                    DEFAULT_BOOTSTRAP_PASSWORD.to_string(),
-                )
-            };
-            println!("[WATCH AUTH] Admin login: admin / {boot_pw} (must change on first login)");
-            ws_server::OfflineWsServer::start_secured(addr, init, auth).expect("bind secured WS server")
+                println!("[WATCH AUTH] Loaded persisted auth state from {}/auth_state.v1", out_dir.display());
+            }
+            ws_server::OfflineWsServer::start_secured_with_tls(addr, init, auth, tls_terminated)
+                .expect("bind secured WS server")
         } else {
-            ws_server::OfflineWsServer::start(addr, init).expect("bind WS server")
+            ws_server::OfflineWsServer::start(addr, init).expect("bind loopback WS server")
         };
         println!("[WATCH] Offline HTTP+WebSocket dashboard at http://{}/ (ws://{}/ws, metrics: /metrics)", s.local_addr(), s.local_addr());
         s
     });
 
-    let mut policy = if strict { PolicyEngine::strict_offline() } else { PolicyEngine::default() };
+    let mut policy = if strict {
+        PolicyEngine::strict_offline()
+    } else {
+        PolicyEngine::default()
+    };
     let mut prev_hash = [0u8; 32];
-    let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_files: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
     let mut ledger_lines = String::new();
-    let mut metrics_ring: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(1000);
+    let mut metrics_ring: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(1000);
     let mut incidents: Vec<(EvidenceBundle, PolicyAction)> = Vec::new();
     let mut rule_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
-    let mut remote_fleet: std::collections::BTreeMap<String, MetricsSnapshot> = std::collections::BTreeMap::new();
+    let mut remote_fleet: std::collections::BTreeMap<String, MetricsSnapshot> =
+        std::collections::BTreeMap::new();
     let mut lat_samples: Vec<f64> = Vec::new();
     const MAX_METRICS_LINES: usize = 1000;
     const MAX_LEDGER_BYTES: usize = 5 * 1024 * 1024;
     const MAX_INCIDENTS_MEM: usize = 500;
+    const MAX_FLEET_HOSTS: usize = 4096;
     let mut total_scanned = 0u64;
+    let mut total_ship_drops = 0u64;
+    let mut total_gaps = 0u64;
     let mut live_state = live_linux.then(|| LiveLinuxState::new(opt_tail_log.as_deref()));
     let mut watch_dirs: Vec<String> = vec![rest[1].clone()];
     if live_linux {
@@ -1973,25 +2248,46 @@ fn cmd_watch(args: &[String]) {
         cycle += 1;
         let t_cycle = Instant::now();
         let scanned_before = total_scanned;
+        let mut cycle_gap = false;
         for wdir in &watch_dirs {
-        if let Ok(entries) = fs::read_dir(wdir) {
+            let Ok(entries) = fs::read_dir(wdir) else {
+                cycle_gap = true;
+                total_gaps += 1;
+                continue;
+            };
             let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
             for p in paths {
-                if !p.is_file() {
+                let Ok(smeta) = fs::symlink_metadata(&p) else {
+                    cycle_gap = true;
+                    continue;
+                };
+                if !smeta.is_file() || smeta.file_type().is_symlink() {
                     continue;
                 }
-                if let Ok(md) = fs::metadata(&p) {
-                    if md.len() > 16 * 1024 * 1024 {
-                        continue;
-                    }
+                if smeta.len() > 16 * 1024 * 1024 {
+                    cycle_gap = true;
+                    total_gaps += 1;
+                    continue;
                 }
+                let mtime_s = smeta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 let key = p.display().to_string();
-                if !seen_files.insert(key.clone()) {
+                let sig_meta = (smeta.len(), mtime_s);
+                if seen_files.get(&key).copied() == Some(sig_meta) {
                     continue;
                 }
                 let t_ev = Instant::now();
-                let Ok(bytes) = fs::read(&p) else { continue };
+                let Ok(bytes) = fs::read(&p) else {
+                    cycle_gap = true;
+                    total_gaps += 1;
+                    continue;
+                };
+                seen_files.insert(key.clone(), sig_meta);
                 let file_sha256 = hex_encode(&sha256(&bytes));
                 if allowlist.check_sha256(&file_sha256) {
                     continue;
@@ -2021,7 +2317,10 @@ fn cmd_watch(args: &[String]) {
                 } else {
                     engine.scan_binary_bytes(&bytes)
                 };
-                let hotspots = if score > 0.40 || !struct_rep.findings.is_empty() || struct_rep.packed_likely {
+                let hotspots = if score > 0.40
+                    || !struct_rep.findings.is_empty()
+                    || struct_rep.packed_likely
+                {
                     localize_hotspots(&bytes, 512, 256, 3)
                 } else {
                     Vec::new()
@@ -2031,7 +2330,10 @@ fn cmd_watch(args: &[String]) {
                     lat_samples.drain(0..2048);
                 }
 
-                let sev = if score > 0.90 || struct_rep.writable_executable_segment || yhits.iter().any(|h| h.severity >= 4) {
+                let sev = if score > 0.90
+                    || struct_rep.writable_executable_segment
+                    || yhits.iter().any(|h| h.severity >= 4)
+                {
                     Severity::Critical
                 } else if score > 0.75 || !yhits.is_empty() {
                     Severity::High
@@ -2040,7 +2342,11 @@ fn cmd_watch(args: &[String]) {
                 } else {
                     Severity::Info
                 };
-                let mut mitre_tags: Vec<String> = struct_rep.findings.iter().map(|f| f.id.to_string()).collect();
+                let mut mitre_tags: Vec<String> = struct_rep
+                    .findings
+                    .iter()
+                    .map(|f| f.id.to_string())
+                    .collect();
                 let mut rule_details: Vec<String> = Vec::new();
                 for yh in &yhits {
                     rule_details.push(format!("{}@0x{:x}", yh.rule_id, yh.first_offset));
@@ -2060,9 +2366,9 @@ fn cmd_watch(args: &[String]) {
                     severity: sev,
                     confidence: score.max(if yhits.is_empty() { 0.0 } else { 0.92 }),
                     novelty: (entropy / 8.0).clamp(0.0, 1.0),
-                    evidence_quality: 1.0,
+                    evidence_quality: if cycle_gap { 0.65 } else { 1.0 },
                     priority: score,
-                    telemetry_gap: false,
+                    telemetry_gap: cycle_gap,
                     graph_truncated: false,
                     mitre_tags,
                     event_ids: vec![abs_path.clone()],
@@ -2081,34 +2387,53 @@ fn cmd_watch(args: &[String]) {
                 };
                 let action = policy.evaluate(&bundle);
 
-                // Active Enforcement: move offending artifact to non-executable quarantine when --strict --quarantine-dir is enabled
+                // TOCTOU-safe Active Enforcement: re-verify non-symlink + exact SHA-256 before moving to quarantine
                 if strict && action != PolicyAction::AlertOnly {
                     if let Some(ref qdir_str) = opt_qdir {
                         let qdir = std::path::Path::new(qdir_str);
-                        if fs::create_dir_all(qdir).is_ok() {
-                            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("artifact");
-                            let qpath = qdir.join(format!("{}_{}.quarantined", &file_sha256[..12], fname));
+                        let verified_same = fs::symlink_metadata(&p)
+                            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                            && fs::read(&p)
+                                .is_ok_and(|cur| hex_encode(&sha256(&cur)) == file_sha256);
+                        if verified_same && fs::create_dir_all(qdir).is_ok() {
+                            let fname =
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("artifact");
+                            let qpath =
+                                qdir.join(format!("{}_{}.quarantined", &file_sha256[..12], fname));
                             if fs::rename(&p, &qpath).is_ok()
                                 || (fs::copy(&p, &qpath).is_ok() && fs::remove_file(&p).is_ok())
                             {
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::fs::PermissionsExt;
-                                    let _ = fs::set_permissions(&qpath, fs::Permissions::from_mode(0o400));
+                                    let _ = fs::set_permissions(
+                                        &qpath,
+                                        fs::Permissions::from_mode(0o400),
+                                    );
                                 }
-                                let meta_path = qdir.join(format!("{}_{}.meta.json", &file_sha256[..12], fname));
+                                let meta_path = qdir.join(format!(
+                                    "{}_{}.meta.json",
+                                    &file_sha256[..12],
+                                    fname
+                                ));
                                 let _ = fs::write(
                                     &meta_path,
                                     format!(
                                         "{{\"original_path\":\"{}\",\"sha256\":\"{}\",\"action\":\"{:?}\",\"rules\":\"{}\"}}\n",
-                                        abs_path,
+                                        escape_json(&abs_path),
                                         file_sha256,
                                         action,
-                                        rule_details.join(",")
+                                        escape_json(&rule_details.join(","))
                                     ),
                                 );
-                                bundle.summary.push_str(&format!(" | QUARANTINED -> {}", qpath.display()));
+                                bundle
+                                    .summary
+                                    .push_str(&format!(" | QUARANTINED -> {}", qpath.display()));
                             }
+                        } else if !verified_same {
+                            bundle
+                                .summary
+                                .push_str(" | QUARANTINE SKIPPED (TOCTOU digest changed)");
                         }
                     }
                 }
@@ -2128,8 +2453,19 @@ fn cmd_watch(args: &[String]) {
                     srv.broadcast(&ecs);
                 }
                 if let Some(ref hub_addr) = opt_ship {
-                    let msg = format!("{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}", identity.host_id, ecs);
-                    post_json_to_hub(hub_addr, &identity.host_id, node_seed.as_ref(), &msg);
+                    let msg = format!(
+                        "{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}",
+                        identity.host_id, ecs
+                    );
+                    if !post_json_to_hub(
+                        hub_addr,
+                        &identity.host_id,
+                        node_seed.as_ref(),
+                        &msg,
+                        allow_insecure_http,
+                    ) {
+                        total_ship_drops += 1;
+                    }
                 }
                 incidents.push((bundle, action));
                 if incidents.len() > MAX_INCIDENTS_MEM {
@@ -2140,7 +2476,6 @@ fn cmd_watch(args: &[String]) {
                     ledger_lines.clear();
                 }
             }
-        }
         }
 
         if let Some(ref mut ls) = live_state {
@@ -2153,8 +2488,11 @@ fn cmd_watch(args: &[String]) {
                 &mut allowlist,
                 incidents.len(),
             );
-            for bundle in live_bundles {
+            for mut bundle in live_bundles {
                 total_scanned += 1;
+                // Honest coverage: periodic user-space polling is not kernel eBPF; mark lower quality on gaps
+                bundle.evidence_quality = if cycle_gap { 0.55 } else { 0.75 };
+                bundle.telemetry_gap = cycle_gap;
                 let action = policy.evaluate(&bundle);
                 let ecs = bundle.to_ecs_json();
                 let mut chain_in = Vec::with_capacity(32 + ecs.len());
@@ -2172,8 +2510,19 @@ fn cmd_watch(args: &[String]) {
                     srv.broadcast(&ecs);
                 }
                 if let Some(ref hub_addr) = opt_ship {
-                    let msg = format!("{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}", identity.host_id, ecs);
-                    post_json_to_hub(hub_addr, &identity.host_id, node_seed.as_ref(), &msg);
+                    let msg = format!(
+                        "{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}",
+                        identity.host_id, ecs
+                    );
+                    if !post_json_to_hub(
+                        hub_addr,
+                        &identity.host_id,
+                        node_seed.as_ref(),
+                        &msg,
+                        allow_insecure_http,
+                    ) {
+                        total_ship_drops += 1;
+                    }
                 }
                 incidents.push((bundle, action));
                 if incidents.len() > MAX_INCIDENTS_MEM {
@@ -2185,12 +2534,10 @@ fn cmd_watch(args: &[String]) {
                 }
             }
             lat_samples.push(t_live.elapsed().as_secs_f64() * 1_000_000.0);
-            if lat_samples.len() > 4096 {
-                lat_samples.drain(0..2048);
-            }
         }
 
-        let mut noisy: Vec<(String, u64)> = rule_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut noisy: Vec<(String, u64)> =
+            rule_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
         noisy.sort_by_key(|a| std::cmp::Reverse(a.1));
         noisy.truncate(5);
 
@@ -2214,6 +2561,8 @@ fn cmd_watch(args: &[String]) {
             events_processed: total_scanned,
             events_per_sec: live_eps,
             suppressed_allowlist: allowlist.suppressed_count,
+            ring_drops: total_ship_drops,
+            telemetry_gaps: total_gaps,
             top_noisy_rules: noisy,
             ..MetricsSnapshot::default()
         };
@@ -2231,23 +2580,38 @@ fn cmd_watch(args: &[String]) {
 
         if let Some(ref hub_addr) = opt_ship {
             let msg = format!("{{\"kind\":\"metrics\",\"metrics\":{}}}", snap.to_jsonl());
-            post_json_to_hub(hub_addr, &identity.host_id, node_seed.as_ref(), &msg);
+            if !post_json_to_hub(
+                hub_addr,
+                &identity.host_id,
+                node_seed.as_ref(),
+                &msg,
+                allow_insecure_http,
+            ) {
+                total_ship_drops += 1;
+            }
         }
 
-        // Drain signed telemetry & incidents pushed from remote enrolled machines
+        // Drain signed telemetry & incidents pushed from remote enrolled machines (bound to verified_node_id)
         if let Some(ref srv) = ws_srv {
-            for item in srv.drain_ingested() {
+            for env in srv.drain_ingested() {
+                let item = env.body;
+                let hid = env.verified_node_id;
                 if item.contains("\"kind\":\"metrics\"") {
-                    let hid = extract_json_str(&item, "host_id").unwrap_or_else(|| "remote".to_string());
+                    if !remote_fleet.contains_key(&hid) && remote_fleet.len() >= MAX_FLEET_HOSTS {
+                        continue;
+                    }
                     let hname = extract_json_str(&item, "hostname").unwrap_or_else(|| hid.clone());
-                    let etag = extract_json_str(&item, "env_tag").unwrap_or_else(|| "remote".to_string());
-                    let os_arch = extract_json_str(&item, "os_arch").unwrap_or_else(|| "linux/x86_64".to_string());
+                    let etag =
+                        extract_json_str(&item, "env_tag").unwrap_or_else(|| "remote".to_string());
+                    let os_arch = extract_json_str(&item, "os_arch")
+                        .unwrap_or_else(|| "linux/x86_64".to_string());
                     let cpu_cores = extract_json_f64(&item, "cpu_cores").unwrap_or(1.0) as usize;
                     let ram_total_gb = extract_json_f64(&item, "ram_total_gb").unwrap_or(0.0);
                     let ram_used_gb = extract_json_f64(&item, "ram_used_gb").unwrap_or(0.0);
                     let disk_total_gb = extract_json_f64(&item, "disk_total_gb").unwrap_or(0.0);
                     let disk_free_gb = extract_json_f64(&item, "disk_free_gb").unwrap_or(0.0);
-                    let server_time_utc = extract_json_str(&item, "server_time_utc").unwrap_or_default();
+                    let server_time_utc =
+                        extract_json_str(&item, "server_time_utc").unwrap_or_default();
                     let now_seen = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs())
@@ -2255,6 +2619,8 @@ fn cmd_watch(args: &[String]) {
                     let eps = extract_json_f64(&item, "ev_per_sec").unwrap_or(0.0);
                     let p95 = extract_json_f64(&item, "p95_us").unwrap_or(0.0);
                     let rss = extract_json_f64(&item, "rss_mb").unwrap_or(0.0);
+                    let rdrops = extract_json_f64(&item, "ring_drops").unwrap_or(0.0) as u64;
+                    let rgaps = extract_json_f64(&item, "telemetry_gaps").unwrap_or(0.0) as u64;
                     remote_fleet.insert(
                         hid.clone(),
                         MetricsSnapshot {
@@ -2272,13 +2638,16 @@ fn cmd_watch(args: &[String]) {
                             events_per_sec: eps,
                             p95_us: p95,
                             rss_mb: rss,
+                            ring_drops: rdrops,
+                            telemetry_gaps: rgaps,
                             ..MetricsSnapshot::default()
                         },
                     );
                 } else if item.contains("\"kind\":\"incident\"") {
-                    let hid = extract_json_str(&item, "host_id").unwrap_or_else(|| "remote".to_string());
-                    let id = extract_json_str(&item, "id").unwrap_or_else(|| format!("SHLD-{hid}-R"));
-                    let msg = extract_json_str(&item, "message").unwrap_or_else(|| "Remote incident".to_string());
+                    let id =
+                        extract_json_str(&item, "id").unwrap_or_else(|| format!("SHLD-{hid}-R"));
+                    let msg = extract_json_str(&item, "message")
+                        .unwrap_or_else(|| "Remote incident".to_string());
                     let sev_n = extract_json_f64(&item, "severity").unwrap_or(1.0) as u8;
                     let conf = extract_json_f64(&item, "confidence").unwrap_or(0.0) as f32;
                     let nov = extract_json_f64(&item, "novelty").unwrap_or(0.0) as f32;
@@ -2298,7 +2667,7 @@ fn cmd_watch(args: &[String]) {
                         severity: sev,
                         confidence: conf,
                         novelty: nov,
-                        evidence_quality: 1.0,
+                        evidence_quality: 0.75,
                         priority: conf,
                         telemetry_gap: false,
                         graph_truncated: false,
@@ -2317,7 +2686,8 @@ fn cmd_watch(args: &[String]) {
             }
         }
 
-        let refs: Vec<(&EvidenceBundle, PolicyAction)> = incidents.iter().map(|(b, a)| (b, *a)).collect();
+        let refs: Vec<(&EvidenceBundle, PolicyAction)> =
+            incidents.iter().map(|(b, a)| (b, *a)).collect();
         let tip_hex = hex_encode(&prev_hash);
         let mut fleet = vec![snap.clone()];
         fleet.extend(remote_fleet.values().cloned());
@@ -2328,8 +2698,10 @@ fn cmd_watch(args: &[String]) {
             &fleet,
         );
         fs::write(out_dir.join("dashboard.html"), &html).expect("write dashboard.html");
-        fs::write(out_dir.join("incidents.chain.jsonl"), &ledger_lines).expect("write incidents.chain.jsonl");
-        fs::write(out_dir.join("telemetry.metrics.jsonl"), &metrics_out).expect("write telemetry.metrics.jsonl");
+        fs::write(out_dir.join("incidents.chain.jsonl"), &ledger_lines)
+            .expect("write incidents.chain.jsonl");
+        fs::write(out_dir.join("telemetry.metrics.jsonl"), &metrics_out)
+            .expect("write telemetry.metrics.jsonl");
         if let Some(ref srv) = ws_srv {
             srv.set_html(html);
             let prom: String = fleet.iter().map(MetricsSnapshot::to_prometheus).collect();
@@ -2356,11 +2728,13 @@ fn cmd_watch(args: &[String]) {
 }
 
 fn cmd_hub(args: &[String]) {
+    use std::io::Write;
     let (opt_bind, rest) = strip_named_flag(args, "--bind");
     let (opt_cycles, rest) = strip_named_flag(&rest, "--cycles");
     let (opt_interval, rest) = strip_named_flag(&rest, "--interval-ms");
+    let (tls_terminated, rest) = has_flag(&rest, "--tls-terminated");
     if rest.len() != 1 {
-        eprintln!("Usage: shield-cli hub [--bind 0.0.0.0:8787] [--cycles N] [--interval-ms MS] <out_dir>");
+        eprintln!("Usage: shield-cli hub [--bind 127.0.0.1:8787] [--tls-terminated] [--cycles N] [--interval-ms MS] <out_dir>");
         process::exit(2);
     }
     let bind_addr = opt_bind.as_deref().unwrap_or("127.0.0.1:8787");
@@ -2373,49 +2747,108 @@ fn cmd_hub(args: &[String]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let (auth, boot_pw) = if std::env::var("SHIELD_RANDOM_BOOTSTRAP").is_ok() {
-        AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now)
-    } else {
-        (
-            AuthEngine::bootstrap_with_password(DEFAULT_PBKDF2_ITERS, DEFAULT_BOOTSTRAP_PASSWORD, now),
-            DEFAULT_BOOTSTRAP_PASSWORD.to_string(),
-        )
-    };
-    let init_html = render_offline_dashboard_html_with_fleet("SHIELD-Prime Multi-Host Hub", &[], "genesis", &[]);
-    let srv = ws_server::OfflineWsServer::start_secured(bind_addr, init_html, auth).expect("bind hub server");
+    let (auth, opt_boot_pw) = AuthEngine::load_or_bootstrap(out_dir, DEFAULT_PBKDF2_ITERS, now)
+        .expect("load or initialize persisted hub auth state");
+    let init_html = render_offline_dashboard_html_with_fleet(
+        "SHIELD-Prime Multi-Host Hub",
+        &[],
+        "genesis",
+        &[],
+    );
+    let srv = ws_server::OfflineWsServer::start_secured_with_tls(
+        bind_addr,
+        init_html,
+        auth,
+        tls_terminated,
+    )
+    .expect("bind hub server");
     println!("[HUB] Zero-Trust Multi-host collector listening on http://{}/ (login: /login, ingest: POST /api/ingest, metrics: GET /metrics)", srv.local_addr());
-    println!("[HUB BOOTSTRAP] Admin login: admin / {boot_pw} (must change on first login)");
+    if opt_boot_pw.is_some() {
+        println!(
+            "[HUB BOOTSTRAP] First-run admin secret written to {}/bootstrap.secret (0600); rotate on first login",
+            out_dir.display()
+        );
+    } else {
+        println!(
+            "[HUB] Loaded persisted auth/node/audit state from {}/auth_state.v1",
+            out_dir.display()
+        );
+    }
 
-    let mut fleet_map: std::collections::BTreeMap<String, MetricsSnapshot> = std::collections::BTreeMap::new();
-    let mut raw_ingested = String::new();
+    const MAX_FLEET_HOSTS: usize = 4096;
+    const MAX_INGEST_LOG_BYTES: u64 = 5 * 1024 * 1024;
+    let ingest_log_path = out_dir.join("hub_ingest.jsonl");
+    let mut fleet_map: std::collections::BTreeMap<String, MetricsSnapshot> =
+        std::collections::BTreeMap::new();
     let mut cycle = 0usize;
     loop {
         cycle += 1;
         let items = srv.drain_ingested();
-        for item in &items {
-            raw_ingested.push_str(item);
-            raw_ingested.push('\n');
+        if !items.is_empty() {
+            if fs::metadata(&ingest_log_path).is_ok_and(|m| m.len() > MAX_INGEST_LOG_BYTES) {
+                let _ = fs::rename(&ingest_log_path, out_dir.join("hub_ingest.jsonl.1"));
+            }
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&ingest_log_path)
+            {
+                for env in &items {
+                    let _ = writeln!(f, "{}", env.body);
+                }
+            }
+        }
+        for env in &items {
+            let item = &env.body;
+            let hid = env.verified_node_id.clone();
             if item.contains("\"kind\":\"incident\"") {
                 if let Some(ecs_pos) = item.find("\"ecs\":") {
                     let ecs_str = item[ecs_pos + 6..].trim_end_matches('}');
                     srv.broadcast(ecs_str);
                 }
             } else if item.contains("\"kind\":\"metrics\"") {
-                let hid = extract_json_str(item, "host_id").unwrap_or_else(|| "unknown".to_string());
+                if !fleet_map.contains_key(&hid) && fleet_map.len() >= MAX_FLEET_HOSTS {
+                    continue;
+                }
                 let hname = extract_json_str(item, "hostname").unwrap_or_else(|| hid.clone());
-                let env_tag = extract_json_str(item, "env_tag").unwrap_or_else(|| "node".to_string());
+                let env_tag =
+                    extract_json_str(item, "env_tag").unwrap_or_else(|| "node".to_string());
+                let os_arch =
+                    extract_json_str(item, "os_arch").unwrap_or_else(|| "linux/x86_64".to_string());
+                let cpu_cores = extract_json_f64(item, "cpu_cores").unwrap_or(1.0) as usize;
+                let ram_total_gb = extract_json_f64(item, "ram_total_gb").unwrap_or(0.0);
+                let ram_used_gb = extract_json_f64(item, "ram_used_gb").unwrap_or(0.0);
+                let disk_total_gb = extract_json_f64(item, "disk_total_gb").unwrap_or(0.0);
+                let disk_free_gb = extract_json_f64(item, "disk_free_gb").unwrap_or(0.0);
+                let server_time_utc = extract_json_str(item, "server_time_utc").unwrap_or_default();
+                let now_seen = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
                 let eps = extract_json_f64(item, "ev_per_sec").unwrap_or(0.0);
                 let p95 = extract_json_f64(item, "p95_us").unwrap_or(0.0);
                 let rss = extract_json_f64(item, "rss_mb").unwrap_or(0.0);
+                let rdrops = extract_json_f64(item, "ring_drops").unwrap_or(0.0) as u64;
+                let rgaps = extract_json_f64(item, "telemetry_gaps").unwrap_or(0.0) as u64;
                 fleet_map.insert(
                     hid.clone(),
                     MetricsSnapshot {
                         host_id: hid,
                         hostname: hname,
                         env_tag,
+                        os_arch,
+                        cpu_cores,
+                        ram_total_gb,
+                        ram_used_gb,
+                        disk_total_gb,
+                        disk_free_gb,
+                        server_time_utc,
+                        last_seen_epoch: now_seen,
                         events_per_sec: eps,
                         p95_us: p95,
                         rss_mb: rss,
+                        ring_drops: rdrops,
+                        telemetry_gaps: rgaps,
                         ..MetricsSnapshot::default()
                     },
                 );
@@ -2423,13 +2856,17 @@ fn cmd_hub(args: &[String]) {
         }
         let fleet: Vec<MetricsSnapshot> = fleet_map.values().cloned().collect();
         let prom: String = fleet.iter().map(MetricsSnapshot::to_prometheus).collect();
-        let html = render_offline_dashboard_html_with_fleet("SHIELD-Prime Multi-Host Hub", &[], "hub-live", &fleet);
+        let html = render_offline_dashboard_html_with_fleet(
+            "SHIELD-Prime Multi-Host Hub",
+            &[],
+            "hub-live",
+            &fleet,
+        );
         fs::write(out_dir.join("dashboard.html"), &html).expect("write hub dashboard");
-        if !raw_ingested.is_empty() {
-            fs::write(out_dir.join("hub_ingest.jsonl"), &raw_ingested).expect("write hub_ingest.jsonl");
-        }
+        let fleet_arr: Vec<String> = fleet.iter().map(MetricsSnapshot::to_jsonl).collect();
         srv.set_html(html);
         srv.set_metrics(prom);
+        srv.set_state_json(format!("{{\"fleet\":[{}]}}", fleet_arr.join(",")));
         if max_cycles > 0 && cycle >= max_cycles {
             break;
         }
@@ -2455,27 +2892,62 @@ fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
     num.parse::<f64>().ok()
 }
 
+fn sarif_exceeds_threshold(sarif_text: &str, level: &str) -> bool {
+    // Parse SARIF results array structurally by inspecting each `"level": "..."` entry inside `"results"`
+    let Some(res_pos) = sarif_text.find("\"results\"") else {
+        return false;
+    };
+    let tail = &sarif_text[res_pos..];
+    let mut idx = 0usize;
+    while let Some(pos) = tail[idx..].find("\"level\"") {
+        let after = &tail[idx + pos + 7..];
+        let trimmed = after.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            if let Some(end) = rest.find('"') {
+                let lv = &rest[..end];
+                let hit = match level {
+                    "medium" => lv == "warning" || lv == "error",
+                    "high" | "critical" => lv == "error",
+                    _ => false,
+                };
+                if hit {
+                    return true;
+                }
+            }
+        }
+        idx += pos + 7;
+    }
+    false
+}
+
 fn cmd_triage(args: &[String]) {
-    let (opt_pk, rest) = strip_key_flag(args);
+    let (opt_key_path, rest) = strip_named_flag(args, "--key");
     let (opt_bdir, rest) = strip_named_flag(&rest, "--bundles-dir");
     let (opt_allow, rest) = strip_named_flag(&rest, "--allowlist");
     let (opt_fail, rest) = strip_named_flag(&rest, "--fail-on");
     let (opt_sarif, rest) = strip_named_flag(&rest, "--out-sarif");
     if rest.len() != 1 {
-        eprintln!("Usage: shield-cli triage [--bundles-dir ./release] [--key <pub.hex>] [--allowlist allow.txt] [--fail-on medium|high|critical] [--out-sarif out.sarif.json] <pcap|zeek|jsonl|audit.log|binary|dir>");
+        eprintln!("Usage: shield-cli triage --key <pub.hex> [--bundles-dir ./release] [--allowlist allow.txt] [--fail-on medium|high|critical] [--out-sarif out.sarif.json] <pcap|zeek|jsonl|audit.log|binary|dir>");
         process::exit(2);
     }
+    let key_path = opt_key_path.unwrap_or_else(|| {
+        eprintln!(
+            "Missing required --key <pub.hex> for triage (no default keys in production builds)"
+        );
+        process::exit(2);
+    });
     let bdir = std::path::Path::new(opt_bdir.as_deref().unwrap_or("./release"));
     let target = &rest[0];
     let tpath = std::path::Path::new(target);
     let sarif_out = opt_sarif.unwrap_or_else(|| "triage_report.sarif.json".to_string());
-    let _allow = load_allowlist(opt_allow.as_deref());
-    let _ = opt_pk;
+    let allow = load_allowlist(opt_allow.as_deref());
 
     if tpath.is_dir() {
         let bs = bdir.join("bytescope_elf_ed25519.shld");
         let sieve = bdir.join("binary30k_norm_sieve_ed25519.shld");
         let mut sub_args = vec![
+            "--key".to_string(),
+            key_path,
             bs.to_string_lossy().into_owned(),
             target.clone(),
             sarif_out.clone(),
@@ -2495,6 +2967,8 @@ fn cmd_triage(args: &[String]) {
         let goose = bdir.join("ustate_goose_v3_ed25519.shld");
         let nov = bdir.join("benign_novelty_ed25519.shld");
         cmd_replay_stream(&[
+            "--key".to_string(),
+            key_path,
             mode.to_string(),
             target.clone(),
             goose.to_string_lossy().into_owned(),
@@ -2502,10 +2976,20 @@ fn cmd_triage(args: &[String]) {
             sarif_out.clone(),
         ]);
     } else if target.ends_with(".log") {
-        cmd_replay_audit(std::slice::from_ref(target));
+        cmd_replay_audit(&["--key".to_string(), key_path, target.clone()]);
     } else {
+        if let Ok(bytes) = fs::read(target) {
+            let digest = hex_encode(&sha256(&bytes));
+            let mut allow_mut = allow;
+            if allow_mut.check_sha256(&digest) {
+                println!("[TRIAGE ALLOWLIST] Suppressed target {target} (sha256={digest})");
+                return;
+            }
+        }
         let bs = bdir.join("bytescope_elf_ed25519.shld");
         cmd_scan(&[
+            "--key".to_string(),
+            key_path,
             bs.to_string_lossy().into_owned(),
             target.clone(),
             sarif_out.clone(),
@@ -2514,12 +2998,7 @@ fn cmd_triage(args: &[String]) {
 
     if let Some(level) = opt_fail {
         if let Ok(sarif_text) = fs::read_to_string(&sarif_out) {
-            let triggered = match level.as_str() {
-                "medium" => sarif_text.contains("\"warning\"") || sarif_text.contains("\"error\""),
-                "high" | "critical" => sarif_text.contains("\"error\""),
-                _ => false,
-            };
-            if triggered {
+            if sarif_exceeds_threshold(&sarif_text, &level) {
                 eprintln!("[TRIAGE FAIL-ON] Threshold '{level}' exceeded in {sarif_out}");
                 process::exit(3);
             }
@@ -2532,36 +3011,44 @@ fn cmd_enroll(args: &[String]) {
     let (opt_hub, rest) = strip_named_flag(args, "--hub");
     let (opt_tok, rest) = strip_named_flag(&rest, "--token");
     let (opt_tag, rest) = strip_named_flag(&rest, "--tag");
+    let (allow_insecure_http, rest) = has_flag(&rest, "--allow-insecure-http");
     if rest.len() != 1 || opt_hub.is_none() || opt_tok.is_none() {
-        eprintln!("Usage: shield-cli enroll --hub <host:port> --token <invite_token> [--tag env] <node_dir>");
+        eprintln!("Usage: shield-cli enroll --hub <host:port> --token <invite_token> [--tag env] [--allow-insecure-http] <node_dir>");
         process::exit(2);
     }
     let hub = opt_hub.unwrap();
+    if !allow_insecure_http && !is_loopback_target(&hub) {
+        eprintln!("Refusing plaintext enrollment to non-loopback hub '{hub}' (use SSH reverse tunnel / loopback or pass --allow-insecure-http)");
+        process::exit(2);
+    }
     let token = opt_tok.unwrap();
     let tag = opt_tag.as_deref().unwrap_or("node");
     let node_dir = std::path::Path::new(&rest[0]);
-    fs::create_dir_all(node_dir).expect("create node_dir");
 
-    let mut ed_seed = [0u8; 32];
-    let mut pq_seed = [0u8; 32];
-    let mut pq_pub_seed = [0u8; 32];
-    let mut urand = fs::File::open("/dev/urandom").expect("open /dev/urandom");
-    urand.read_exact(&mut ed_seed).expect("read ed_seed");
-    urand.read_exact(&mut pq_seed).expect("read pq_seed");
-    urand.read_exact(&mut pq_pub_seed).expect("read pq_pub_seed");
+    let ed_seed = try_random_bytes_32().expect("CSPRNG /dev/urandom unavailable");
+    let pq_seed = try_random_bytes_32().expect("CSPRNG /dev/urandom unavailable");
+    let pq_pub_seed = try_random_bytes_32().expect("CSPRNG /dev/urandom unavailable");
 
     let ed_pk = ed25519::public_key_from_seed(&ed_seed);
     let wots = WotsKeypair::from_seed(pq_seed, pq_pub_seed);
     let identity = NodeIdentity::detect(tag, false);
 
-    fs::write(node_dir.join("node.ed25519.seed"), format!("{}\n", hex_encode(&ed_seed))).expect("write node seed");
-    fs::write(node_dir.join("node.pq_wots.root"), format!("{}\n", hex_encode(&wots.pub_root))).expect("write pq root");
+    write_secret_file(
+        &node_dir.join("node.ed25519.seed"),
+        &format!("{}\n", hex_encode(&ed_seed)),
+    )
+    .expect("write node seed (0600)");
+    fs::write(
+        node_dir.join("node.pq_wots.root"),
+        format!("{}\n", hex_encode(&wots.pub_root)),
+    )
+    .expect("write pq root");
 
     let body = format!(
         "{{\"invite_token\":\"{}\",\"host_id\":\"{}\",\"hostname\":\"{}\",\"ed25519_pub\":\"{}\",\"pq_pub_root\":\"{}\",\"pq_pub_seed\":\"{}\"}}",
-        token,
-        identity.host_id,
-        identity.hostname,
+        escape_json_str(&token),
+        escape_json_str(&identity.host_id),
+        escape_json_str(&identity.hostname),
         hex_encode(&ed_pk),
         hex_encode(&wots.pub_root),
         hex_encode(&wots.pub_seed)
@@ -2569,6 +3056,8 @@ fn cmd_enroll(args: &[String]) {
     let clean = hub.strip_prefix("http://").unwrap_or(&hub);
     let host_port = clean.split('/').next().unwrap_or(clean);
     let mut stream = std::net::TcpStream::connect(host_port).expect("connect to hub");
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
     let req = format!(
         "POST /api/enroll HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -2576,8 +3065,14 @@ fn cmd_enroll(args: &[String]) {
     );
     stream.write_all(req.as_bytes()).expect("send enroll");
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read enroll response");
-    println!("[ENROLL] hub={host_port} host_id={} response={}", identity.host_id, resp.lines().last().unwrap_or(""));
+    stream
+        .read_to_string(&mut resp)
+        .expect("read enroll response");
+    println!(
+        "[ENROLL] hub={host_port} host_id={} response={}",
+        identity.host_id,
+        resp.lines().last().unwrap_or("")
+    );
 }
 
 fn main() {
@@ -2607,7 +3102,7 @@ fn main() {
         "monitor" => cmd_monitor(&args[2..]),
         "bench-vs" => cmd_bench_vs(&args[2..]),
         other => {
-            eprintln!("Unknown command: {}", other);
+            eprintln!("Unknown command: {other}");
             process::exit(2);
         }
     }

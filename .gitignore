@@ -22,9 +22,13 @@
 # Exclude internal RU/UA Docs folder (public English documentation is in README.md)
 /Docs/
 
-# Exclude private signing keys and local runtime logs
+# Exclude private signing keys, bootstrap secrets, persisted auth state, and local runtime logs
 *.seed
 *.key
+priv_seed.hex
+*.secret
+auth_state.v1
+auth_state.v1.tmp
 *.sarif.json
 *.ecs.json
 *.chain.jsonl

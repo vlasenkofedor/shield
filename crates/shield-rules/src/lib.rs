@@ -122,7 +122,8 @@ impl Tier0RuleEngine {
     pub fn evaluate_network(&mut self, obs: &NetworkFlowObservation<'_>, out: &mut Vec<RuleMatch>) {
         if obs.proto == 6 {
             let f = obs.tcp_flags;
-            let syn_fin = (f & (tcp_flags::SYN | tcp_flags::FIN)) == (tcp_flags::SYN | tcp_flags::FIN);
+            let syn_fin =
+                (f & (tcp_flags::SYN | tcp_flags::FIN)) == (tcp_flags::SYN | tcp_flags::FIN);
             let xmas = (f & (tcp_flags::FIN | tcp_flags::PSH | tcp_flags::URG))
                 == (tcp_flags::FIN | tcp_flags::PSH | tcp_flags::URG);
             let null_scan = f == 0 && (obs.in_pkts + obs.out_pkts) > 0;
@@ -151,7 +152,11 @@ impl Tier0RuleEngine {
             }
         }
 
-        if obs.proto == 17 && obs.in_bytes > 0 && obs.out_bytes > obs.in_bytes.saturating_mul(30) && obs.out_bytes > 65_536 {
+        if obs.proto == 17
+            && obs.in_bytes > 0
+            && obs.out_bytes > obs.in_bytes.saturating_mul(30)
+            && obs.out_bytes > 65_536
+        {
             out.push(RuleMatch {
                 rule_id: "SHLD-NET-004",
                 mitre_technique: "T1498.002",
@@ -168,18 +173,22 @@ impl Tier0RuleEngine {
                     mitre_technique: "T1071.004",
                     domain: RuleDomain::NetworkDnsCovert,
                     severity: RuleSeverity::High,
-                    description: "High-entropy or oversized DNS subdomain label (DNS tunneling / DGA)",
+                    description:
+                        "High-entropy or oversized DNS subdomain label (DNS tunneling / DGA)",
                 });
             }
         }
 
-        if obs.timestamp_ns > 0 && self.record_and_check_beacon(obs.subject_id, obs.dst_endpoint_hash, obs.timestamp_ns) {
+        if obs.timestamp_ns > 0
+            && self.record_and_check_beacon(obs.subject_id, obs.dst_endpoint_hash, obs.timestamp_ns)
+        {
             out.push(RuleMatch {
                 rule_id: "SHLD-NET-005",
                 mitre_technique: "T1071.001",
                 domain: RuleDomain::NetworkBeacon,
                 severity: RuleSeverity::High,
-                description: "Low-jitter periodic C2 beaconing cadence detected across encrypted flows",
+                description:
+                    "Low-jitter periodic C2 beaconing cadence detected across encrypted flows",
             });
         }
     }
@@ -237,7 +246,8 @@ impl Tier0RuleEngine {
                         mitre_technique: "T1059.004",
                         domain: RuleDomain::HostExecution,
                         severity: RuleSeverity::Critical,
-                        description: "Network service daemon spawned interactive shell or LotL interpreter",
+                        description:
+                            "Network service daemon spawned interactive shell or LotL interpreter",
                     });
                 }
                 if ev.exe_path.contains("(deleted)")
@@ -250,7 +260,8 @@ impl Tier0RuleEngine {
                         mitre_technique: "T1620",
                         domain: RuleDomain::HostExecution,
                         severity: RuleSeverity::Critical,
-                        description: "Fileless or ephemeral-path binary execution (memfd / deleted / shm)",
+                        description:
+                            "Fileless or ephemeral-path binary execution (memfd / deleted / shm)",
                     });
                 }
             }
@@ -260,11 +271,13 @@ impl Tier0RuleEngine {
                     mitre_technique: "T1620",
                     domain: RuleDomain::HostExecution,
                     severity: RuleSeverity::High,
-                    description: "Anonymous in-memory executable file descriptor created (memfd_create)",
+                    description:
+                        "Anonymous in-memory executable file descriptor created (memfd_create)",
                 });
             }
             HostOp::OpenRead => {
-                if is_sensitive_credential_path(ev.target_path) && !is_trusted_auth_binary(ev.comm) {
+                if is_sensitive_credential_path(ev.target_path) && !is_trusted_auth_binary(ev.comm)
+                {
                     out.push(RuleMatch {
                         rule_id: "SHLD-HOST-002",
                         mitre_technique: "T1003.008",
@@ -292,12 +305,16 @@ impl Tier0RuleEngine {
                         mitre_technique: "T1055.008",
                         domain: RuleDomain::HostInjection,
                         severity: RuleSeverity::Critical,
-                        description: "Non-debugger process invoked ptrace attach (process injection)",
+                        description:
+                            "Non-debugger process invoked ptrace attach (process injection)",
                     });
                 }
             }
             HostOp::SetuidRoot => {
-                if ev.prev_uid != 0 && ev.new_euid == 0 && !matches!(ev.comm, "sudo" | "su" | "sshd" | "login" | "polkitd") {
+                if ev.prev_uid != 0
+                    && ev.new_euid == 0
+                    && !matches!(ev.comm, "sudo" | "su" | "sshd" | "login" | "polkitd")
+                {
                     out.push(RuleMatch {
                         rule_id: "SHLD-HOST-005",
                         mitre_technique: "T1548.001",
@@ -308,7 +325,11 @@ impl Tier0RuleEngine {
                 }
             }
             HostOp::LoadKernelModule => {
-                let sev = if ev.in_container { RuleSeverity::Critical } else { RuleSeverity::High };
+                let sev = if ev.in_container {
+                    RuleSeverity::Critical
+                } else {
+                    RuleSeverity::High
+                };
                 out.push(RuleMatch {
                     rule_id: "SHLD-HOST-007",
                     mitre_technique: "T1611",
@@ -324,14 +345,37 @@ impl Tier0RuleEngine {
 fn is_server_daemon(comm: &str) -> bool {
     matches!(
         comm,
-        "nginx" | "apache2" | "httpd" | "postgres" | "mysqld" | "mariadbd" | "redis-server" | "php-fpm" | "tomcat" | "node" | "java"
+        "nginx"
+            | "apache2"
+            | "httpd"
+            | "postgres"
+            | "mysqld"
+            | "mariadbd"
+            | "redis-server"
+            | "php-fpm"
+            | "tomcat"
+            | "node"
+            | "java"
     )
 }
 
 fn is_shell_or_lolbin(comm: &str) -> bool {
     matches!(
         comm,
-        "sh" | "bash" | "dash" | "zsh" | "ksh" | "python" | "python3" | "perl" | "ruby" | "nc" | "ncat" | "netcat" | "curl" | "wget" | "socat"
+        "sh" | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "python"
+            | "python3"
+            | "perl"
+            | "ruby"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "curl"
+            | "wget"
+            | "socat"
     )
 }
 
@@ -346,7 +390,10 @@ fn is_sensitive_credential_path(path: &str) -> bool {
 }
 
 fn is_trusted_auth_binary(comm: &str) -> bool {
-    matches!(comm, "sshd" | "sudo" | "su" | "login" | "passwd" | "unix_chkpwd" | "systemd")
+    matches!(
+        comm,
+        "sshd" | "sudo" | "su" | "login" | "passwd" | "unix_chkpwd" | "systemd"
+    )
 }
 
 fn is_persistence_target(path: &str) -> bool {

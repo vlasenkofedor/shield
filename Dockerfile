@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Build static release binary (0 external Rust crates)
-FROM rust:1.85-bookworm AS builder
+# Stage 1: Build static release binary (0 external Rust crates, Rust 1.88+ for edition 2024)
+FROM rust:1.88-bookworm AS builder
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY assets ./assets
-RUN cargo build --release -p shield-cli
+RUN cargo build --release --locked -p shield-cli
 
 # Stage 2: Minimal non-root runtime image
 FROM debian:bookworm-slim AS runtime
@@ -21,4 +21,5 @@ WORKDIR /var/lib/shield
 EXPOSE 8787
 
 ENTRYPOINT ["/usr/local/bin/shield-cli"]
-CMD ["hub", "--bind", "0.0.0.0:8787", "/var/lib/shield/data"]
+# Bind loopback by default; place behind a TLS-terminating reverse proxy and pass --bind 0.0.0.0:8787 --tls-terminated when exposing
+CMD ["hub", "--bind", "127.0.0.1:8787", "/var/lib/shield/data"]

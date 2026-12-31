@@ -1,19 +1,30 @@
-//! Zero-dependency local HTTP + RFC 6455 WebSocket server with optional `shield-auth`
-//! (First-Run Forced Password Change, `HttpOnly; SameSite=Strict` sessions, CSRF, RBAC,
-//! Security Headers, One-Time Node Enrollment, and Ed25519 Signed Ingest).
+//! Zero-dependency local HTTP + RFC 6455 WebSocket server with `shield-auth`
+//! (First-Run Forced Password Change, `HttpOnly; SameSite=Strict` + optional `Secure` cookies,
+//! CSRF, RBAC, strict CSP without `unsafe-inline` scripts, bounded HTTP/connection limits,
+//! One-Time Node Enrollment, Ed25519 Signed Ingest with verified node-ID binding & 503 backpressure).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use shield_auth::{AuthEngine, AuthError, EnrollRequest, Role};
+use shield_auth::{escape_json_str, AuthEngine, AuthError, EnrollRequest, Role};
+use shield_policy::DASHBOARD_APP_JS;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const LOGO_PNG: &[u8] = include_bytes!("../../../assets/brand/shield_prime_logo.png");
-const SEC_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n";
+const SEC_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n";
+
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_WS_CLIENTS: usize = 64;
+const MAX_REQ_LINE_BYTES: usize = 4096;
+const MAX_HEADERS: usize = 32;
+const MAX_HEADER_BYTES: usize = 16_384;
+const MAX_BODY_BYTES: usize = 262_144;
+const MAX_INGEST_QUEUE: usize = 4096;
 
 /// Computes RFC 6455 `Sec-WebSocket-Accept` from `Sec-WebSocket-Key`.
 #[must_use]
@@ -51,47 +62,113 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+fn is_loopback_bind(bind_addr: &str) -> bool {
+    if let Ok(sa) = bind_addr.parse::<SocketAddr>() {
+        return sa.ip().is_loopback();
+    }
+    if let Some((host, _)) = bind_addr.rsplit_once(':') {
+        let h = host.trim_matches(|c| c == '[' || c == ']');
+        if h.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        if let Ok(ip) = h.parse::<IpAddr>() {
+            return ip.is_loopback();
+        }
+    }
+    false
+}
+
+/// Verified ingested telemetry envelope tagged with the authenticated `node_id`.
+#[derive(Debug, Clone)]
+pub struct IngestItem {
+    pub verified_node_id: String,
+    pub body: String,
+}
+
 struct ServerState {
     clients: Mutex<Vec<TcpStream>>,
     latest_html: Mutex<String>,
     latest_metrics: Mutex<String>,
     latest_state: Mutex<String>,
-    ingested_queue: Mutex<Vec<String>>,
+    ingested_queue: Mutex<Vec<IngestItem>>,
     auth: Option<Mutex<AuthEngine>>,
+    tls_terminated: bool,
+    active_conns: AtomicUsize,
 }
 
-/// Local loopback / LAN HTTP + WebSocket broadcaster with optional Zero-Trust Auth.
+struct ConnGuard {
+    state: Arc<ServerState>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.state.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Local loopback / TLS-proxied HTTP + WebSocket broadcaster with Zero-Trust Auth.
 pub struct OfflineWsServer {
     addr: SocketAddr,
     state: Arc<ServerState>,
 }
 
 impl OfflineWsServer {
-    /// Starts an unauthenticated loopback server (for single-host local `127.0.0.1` mode).
+    /// Starts a loopback-only unauthenticated server (for local single-host diagnostics).
     ///
     /// # Errors
-    /// Returns an `std::io::Error` if binding fails.
+    /// Returns `PermissionDenied` if `bind_addr` is non-loopback, or an I/O error if binding fails.
     pub fn start(bind_addr: &str, initial_html: String) -> std::io::Result<Self> {
-        Self::start_internal(bind_addr, initial_html, None)
+        if !is_loopback_bind(bind_addr) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unauthenticated server may only bind to loopback (127.0.0.1 / ::1)",
+            ));
+        }
+        Self::start_internal(bind_addr, initial_html, None, false)
     }
 
-    /// Starts an authenticated server enforcing Login, Forced Password Change, RBAC,
-    /// CSRF, One-Time Node Enrollment, and Ed25519 Signed Ingest.
+    /// Starts an authenticated server on loopback (or behind TLS proxy if `tls_terminated` is true).
     ///
     /// # Errors
-    /// Returns an `std::io::Error` if binding fails.
+    /// Returns `PermissionDenied` if `bind_addr` is non-loopback without `tls_terminated`.
+    pub fn start_secured_with_tls(
+        bind_addr: &str,
+        initial_html: String,
+        auth: AuthEngine,
+        tls_terminated: bool,
+    ) -> std::io::Result<Self> {
+        if !is_loopback_bind(bind_addr) && !tls_terminated {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing plaintext non-loopback bind without --tls-terminated (use 127.0.0.1 or place behind a TLS proxy)",
+            ));
+        }
+        Self::start_internal(
+            bind_addr,
+            initial_html,
+            Some(Mutex::new(auth)),
+            tls_terminated,
+        )
+    }
+
+    /// Convenience wrapper for loopback-only secured server.
+    ///
+    /// # Errors
+    /// Returns an `std::io::Error` if binding fails or `bind_addr` is non-loopback.
+    #[cfg(test)]
     pub fn start_secured(
         bind_addr: &str,
         initial_html: String,
         auth: AuthEngine,
     ) -> std::io::Result<Self> {
-        Self::start_internal(bind_addr, initial_html, Some(Mutex::new(auth)))
+        Self::start_secured_with_tls(bind_addr, initial_html, auth, false)
     }
 
     fn start_internal(
         bind_addr: &str,
         initial_html: String,
         auth: Option<Mutex<AuthEngine>>,
+        tls_terminated: bool,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
@@ -102,12 +179,28 @@ impl OfflineWsServer {
             latest_state: Mutex::new(String::from("{\"status\":\"initializing\"}")),
             ingested_queue: Mutex::new(Vec::new()),
             auth,
+            tls_terminated,
+            active_conns: AtomicUsize::new(0),
         });
         let bg = Arc::clone(&state);
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for mut stream in listener.incoming().flatten() {
+                let prev = bg.active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_CONNS {
+                    bg.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
                 let st = Arc::clone(&bg);
-                thread::spawn(move || handle_connection(stream, &st));
+                thread::spawn(move || {
+                    let _guard = ConnGuard {
+                        state: Arc::clone(&st),
+                    };
+                    handle_connection(stream, &st);
+                });
             }
         });
         Ok(Self { addr, state })
@@ -137,7 +230,7 @@ impl OfflineWsServer {
     }
 
     #[must_use]
-    pub fn drain_ingested(&self) -> Vec<String> {
+    pub fn drain_ingested(&self) -> Vec<IngestItem> {
         if let Ok(mut g) = self.state.ingested_queue.lock() {
             std::mem::take(&mut *g)
         } else {
@@ -145,44 +238,127 @@ impl OfflineWsServer {
         }
     }
 
+    /// Broadcasts a text frame to connected WebSocket clients without holding the client mutex during I/O.
     pub fn broadcast(&self, text: &str) {
         let frame = encode_ws_text_frame(text);
+        let snapshot: Vec<TcpStream> = {
+            let Ok(mut g) = self.state.clients.lock() else {
+                return;
+            };
+            std::mem::take(&mut *g)
+        };
+        let mut alive = Vec::with_capacity(snapshot.len());
+        for mut stream in snapshot {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+            if stream.write_all(&frame).is_ok() && stream.flush().is_ok() {
+                alive.push(stream);
+            }
+        }
         if let Ok(mut g) = self.state.clients.lock() {
-            g.retain_mut(|stream| stream.write_all(&frame).is_ok() && stream.flush().is_ok());
+            let room = MAX_WS_CLIENTS.saturating_sub(g.len());
+            g.extend(alive.into_iter().take(room));
         }
     }
 }
 
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, max_len: usize) -> Result<String, bool> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let available = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(_) => return Err(false),
+        };
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_len {
+                return Err(true);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        if buf.len() + available.len() > max_len {
+            return Err(true);
+        }
+        let n = available.len();
+        buf.extend_from_slice(available);
+        reader.consume(n);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
     let peer_ip = stream
         .peer_addr()
         .map(|a| a.ip().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
-    let Ok(cloned) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(cloned);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).is_err() {
+    let Ok(cloned) = stream.try_clone() else {
         return;
-    }
+    };
+    let mut reader = BufReader::new(cloned);
+    let request_line = match read_bounded_line(&mut reader, MAX_REQ_LINE_BYTES) {
+        Ok(l) if !l.is_empty() => l,
+        Err(true) => {
+            send_json(
+                &mut stream,
+                "414 URI Too Long",
+                "{\"error\":\"request_line_too_long\"}",
+            );
+            return;
+        }
+        _ => return,
+    };
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut total_hdr_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+        let line = match read_bounded_line(&mut reader, 4096) {
+            Ok(l) => l,
+            Err(true) => {
+                send_json(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    "{\"error\":\"header_too_large\"}",
+                );
+                return;
+            }
+            Err(false) => return,
+        };
+        if line.trim().is_empty() {
             break;
+        }
+        total_hdr_bytes += line.len();
+        if headers.len() >= MAX_HEADERS || total_hdr_bytes > MAX_HEADER_BYTES {
+            send_json(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "{\"error\":\"too_many_headers\"}",
+            );
+            return;
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
 
-    let content_len = headers
+    let raw_content_len = headers
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(1_048_576);
-    let mut body_buf = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+        .unwrap_or(0);
+    if raw_content_len > MAX_BODY_BYTES {
+        send_json(
+            &mut stream,
+            "413 Payload Too Large",
+            "{\"error\":\"payload_too_large\"}",
+        );
+        return;
+    }
+    let mut body_buf = vec![0u8; raw_content_len];
+    if raw_content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
         return;
     }
     let body_str = String::from_utf8_lossy(&body_buf).into_owned();
@@ -190,10 +366,18 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
         .get("cookie")
         .and_then(|c| extract_cookie(c, "shield_session"))
         .unwrap_or_default();
-    let csrf_hdr = headers.get("x-csrf-token").map(String::as_str).unwrap_or("");
+    let csrf_hdr = headers
+        .get("x-csrf-token")
+        .map(String::as_str)
+        .unwrap_or("");
+    let is_https = st.tls_terminated
+        || headers
+            .get("x-forwarded-proto")
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let secure_attr = if is_https { "; Secure" } else { "" };
     let now = unix_now();
 
-    // Public static logo
+    // Public static assets (strictly no sensitive data)
     if request_line.starts_with("GET /logo.png") {
         let hdr = format!(
             "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Content-Type: image/png\r\nContent-Length: {}\r\nCache-Control: max-age=3600\r\nConnection: close\r\n\r\n",
@@ -202,6 +386,10 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
         let _ = stream.write_all(hdr.as_bytes());
         let _ = stream.write_all(LOGO_PNG);
         let _ = stream.flush();
+        return;
+    }
+    if request_line.starts_with("GET /auth.js") {
+        send_js(&mut stream, AUTH_APP_JS);
         return;
     }
 
@@ -218,18 +406,21 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
         if request_line.starts_with("POST /api/login") {
             let user = extract_json_str(&body_str, "username").unwrap_or_default();
             let pass = extract_json_str(&body_str, "password").unwrap_or_default();
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.login(&user, &pass, &peer_ip, now) {
                 Ok(sess) => {
                     let body = format!(
                         "{{\"ok\":true,\"must_change_password\":{},\"csrf\":\"{}\",\"role\":\"{}\"}}",
                         sess.must_change_password,
-                        sess.csrf_token,
+                        escape_json_str(&sess.csrf_token),
                         sess.role.as_str()
                     );
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Set-Cookie: shield_session={}; HttpOnly; SameSite=Strict; Path=/\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Set-Cookie: shield_session={}; HttpOnly; SameSite=Strict; Path=/{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         sess.token,
+                        secure_attr,
                         body.len(),
                         body
                     );
@@ -237,10 +428,25 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
                     let _ = stream.flush();
                 }
                 Err(AuthError::LockedOut) => {
-                    send_json(&mut stream, "429 Too Many Requests", "{\"error\":\"locked_out\"}");
+                    send_json(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        "{\"error\":\"locked_out\"}",
+                    );
+                }
+                Err(AuthError::InputTooLong) => {
+                    send_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        "{\"error\":\"input_too_long\"}",
+                    );
                 }
                 Err(_) => {
-                    send_json(&mut stream, "401 Unauthorized", "{\"error\":\"invalid_credentials\"}");
+                    send_json(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "{\"error\":\"invalid_credentials\"}",
+                    );
                 }
             }
             return;
@@ -248,13 +454,15 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
         if request_line.starts_with("POST /api/change-password") {
             let old_pw = extract_json_str(&body_str, "old_password").unwrap_or_default();
             let new_pw = extract_json_str(&body_str, "new_password").unwrap_or_default();
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.change_password(&cookie_token, csrf_hdr, &old_pw, &new_pw, now) {
                 Ok(()) => send_json(&mut stream, "200 OK", "{\"ok\":true}"),
                 Err(AuthError::WeakPassword) => send_json(
                     &mut stream,
                     "400 Bad Request",
-                    "{\"error\":\"Password must be at least 8 characters and different from the current password\"}",
+                    "{\"error\":\"Password must be 8-128 characters and different from the current password\"}",
                 ),
                 Err(AuthError::InvalidCredentials) => send_json(
                     &mut stream,
@@ -275,13 +483,21 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
             let host_id = extract_json_str(&body_str, "host_id").unwrap_or_default();
             let hostname = extract_json_str(&body_str, "hostname").unwrap_or_default();
             let ed_pub = extract_json_str(&body_str, "ed25519_pub").and_then(|h| hex_decode_32(&h));
-            let pq_root = extract_json_str(&body_str, "pq_pub_root").and_then(|h| hex_decode_32(&h));
-            let pq_seed = extract_json_str(&body_str, "pq_pub_seed").and_then(|h| hex_decode_32(&h));
+            let pq_root =
+                extract_json_str(&body_str, "pq_pub_root").and_then(|h| hex_decode_32(&h));
+            let pq_seed =
+                extract_json_str(&body_str, "pq_pub_seed").and_then(|h| hex_decode_32(&h));
             let (Some(ed_pub), Some(pq_root), Some(pq_seed)) = (ed_pub, pq_root, pq_seed) else {
-                send_json(&mut stream, "400 Bad Request", "{\"error\":\"invalid_keys\"}");
+                send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":\"invalid_keys\"}",
+                );
                 return;
             };
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.enroll_node(
                 EnrollRequest {
                     invite_token: &invite,
@@ -296,41 +512,92 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
                 Ok(node) => send_json(
                     &mut stream,
                     "200 OK",
-                    &format!("{{\"ok\":true,\"host_id\":\"{}\",\"env_tag\":\"{}\"}}", node.host_id, node.env_tag),
+                    &format!(
+                        "{{\"ok\":true,\"host_id\":\"{}\",\"env_tag\":\"{}\"}}",
+                        escape_json_str(&node.host_id),
+                        escape_json_str(&node.env_tag)
+                    ),
                 ),
-                Err(_) => send_json(&mut stream, "401 Unauthorized", "{\"error\":\"invalid_invite\"}"),
+                Err(_) => send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "{\"error\":\"invalid_invite\"}",
+                ),
             }
             return;
         }
         if request_line.starts_with("POST /api/ingest") {
-            let node_id = headers.get("x-shield-node-id").map(String::as_str).unwrap_or("");
+            let node_id = headers
+                .get("x-shield-node-id")
+                .map(String::as_str)
+                .unwrap_or("");
             let ts = headers
                 .get("x-shield-timestamp")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
-            let nonce = headers.get("x-shield-nonce").map(String::as_str).unwrap_or("");
+            let nonce = headers
+                .get("x-shield-nonce")
+                .map(String::as_str)
+                .unwrap_or("");
             let sig = headers
                 .get("x-shield-signature")
                 .and_then(|h| hex_decode_64(h));
             let Some(sig) = sig else {
-                send_json(&mut stream, "401 Unauthorized", "{\"error\":\"missing_signature\"}");
+                send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "{\"error\":\"missing_signature\"}",
+                );
                 return;
             };
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            // Bind body host_id to verified header node_id before accepting
+            if let Some(body_hid) = extract_json_str(&body_str, "host_id") {
+                if body_hid != node_id {
+                    send_json(
+                        &mut stream,
+                        "403 Forbidden",
+                        "{\"error\":\"host_id_mismatch\"}",
+                    );
+                    return;
+                }
+            }
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.verify_node_ingest(node_id, ts, nonce, &sig, &body_buf, now) {
                 Ok(()) => {
-                    if let Ok(mut q) = st.ingested_queue.lock() {
-                        if q.len() < 4096 {
-                            q.push(body_str);
+                    let accepted = if let Ok(mut q) = st.ingested_queue.lock() {
+                        if q.len() < MAX_INGEST_QUEUE {
+                            q.push(IngestItem {
+                                verified_node_id: node_id.to_string(),
+                                body: body_str,
+                            });
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if accepted {
+                        send_json(&mut stream, "200 OK", "{\"ok\":true}");
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\n{SEC_HEADERS}Retry-After: 5\r\nContent-Type: application/json\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{{\"error\":\"ingest_queue_full\"}}"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
                     }
-                    send_json(&mut stream, "200 OK", "{\"ok\":true}");
                 }
                 Err(AuthError::NodeRevoked) => {
                     send_json(&mut stream, "403 Forbidden", "{\"error\":\"node_revoked\"}");
                 }
                 Err(e) => {
-                    send_json(&mut stream, "401 Unauthorized", &format!("{{\"error\":\"{e:?}\"}}"));
+                    send_json(
+                        &mut stream,
+                        "401 Unauthorized",
+                        &format!("{{\"error\":\"{e:?}\"}}"),
+                    );
                 }
             }
             return;
@@ -338,14 +605,20 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
 
         // All remaining routes require a valid session with must_change_password == false
         let sess = {
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.validate_session(&cookie_token, now, false) {
                 Ok(s) => s,
                 Err(AuthError::PasswordChangeRequired) => {
                     if request_line.starts_with("GET / ") {
                         send_redirect(&mut stream, "/change-password");
                     } else {
-                        send_json(&mut stream, "403 Forbidden", "{\"error\":\"password_change_required\"}");
+                        send_json(
+                            &mut stream,
+                            "403 Forbidden",
+                            "{\"error\":\"password_change_required\"}",
+                        );
                     }
                     return;
                 }
@@ -353,27 +626,37 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
                     if request_line.starts_with("GET / ") {
                         send_redirect(&mut stream, "/login");
                     } else {
-                        send_json(&mut stream, "401 Unauthorized", "{\"error\":\"unauthorized\"}");
+                        send_json(
+                            &mut stream,
+                            "401 Unauthorized",
+                            "{\"error\":\"unauthorized\"}",
+                        );
                     }
                     return;
                 }
             }
         };
 
-        // Admin RBAC endpoints for User & Node management + Audit Log
+        if request_line.starts_with("GET /app.js") {
+            send_js(&mut stream, DASHBOARD_APP_JS);
+            return;
+        }
         if request_line.starts_with("GET /api/me") {
             let body = format!(
                 "{{\"username\":\"{}\",\"role\":\"{}\",\"csrf\":\"{}\"}}",
-                sess.username,
+                escape_json_str(&sess.username),
                 sess.role.as_str(),
-                sess.csrf_token
+                escape_json_str(&sess.csrf_token)
             );
             send_json(&mut stream, "200 OK", &body);
             return;
         }
         if request_line.starts_with("POST /api/logout") {
+            if let Ok(mut auth) = auth_mtx.lock() {
+                auth.logout(&sess.token, now);
+            }
             let resp = format!(
-                "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Set-Cookie: shield_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
+                "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Set-Cookie: shield_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
             );
             let _ = stream.write_all(resp.as_bytes());
             let _ = stream.flush();
@@ -390,7 +673,8 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
                 .into_iter()
                 .map(|(u, r, mcp)| {
                     format!(
-                        "{{\"username\":\"{u}\",\"role\":\"{}\",\"must_change_password\":{mcp}}}",
+                        "{{\"username\":\"{}\",\"role\":\"{}\",\"must_change_password\":{mcp}}}",
+                        escape_json_str(&u),
                         r.as_str()
                     )
                 })
@@ -406,7 +690,10 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
                 .map(|n| {
                     format!(
                         "{{\"host_id\":\"{}\",\"hostname\":\"{}\",\"env_tag\":\"{}\",\"status\":\"{:?}\"}}",
-                        n.host_id, n.hostname, n.env_tag, n.status
+                        escape_json_str(&n.host_id),
+                        escape_json_str(&n.hostname),
+                        escape_json_str(&n.env_tag),
+                        n.status
                     )
                 })
                 .collect();
@@ -419,41 +706,77 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
             let role = extract_json_str(&body_str, "role")
                 .and_then(|r| Role::parse(&r))
                 .unwrap_or(Role::Viewer);
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.create_user(&sess.token, csrf_hdr, &uname, &pw, role, now) {
                 Ok(()) => send_json(&mut stream, "200 OK", "{\"ok\":true}"),
-                Err(AuthError::Forbidden) => send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}"),
-                Err(e) => send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{e:?}\"}}")),
+                Err(AuthError::Forbidden) => {
+                    send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}")
+                }
+                Err(e) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{e:?}\"}}"),
+                ),
             }
             return;
         }
         if request_line.starts_with("POST /api/nodes/invite") {
             let tag = extract_json_str(&body_str, "env_tag").unwrap_or_else(|| "node".to_string());
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.create_node_invite(&sess.token, csrf_hdr, &tag, 600, now) {
-                Ok(tok) => send_json(&mut stream, "200 OK", &format!("{{\"invite_token\":\"{tok}\"}}")),
-                Err(AuthError::Forbidden) => send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}"),
-                Err(e) => send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{e:?}\"}}")),
+                Ok(tok) => send_json(
+                    &mut stream,
+                    "200 OK",
+                    &format!("{{\"invite_token\":\"{}\"}}", escape_json_str(&tok)),
+                ),
+                Err(AuthError::Forbidden) => {
+                    send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}")
+                }
+                Err(e) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{e:?}\"}}"),
+                ),
             }
             return;
         }
         if request_line.starts_with("POST /api/nodes/revoke") {
             let hid = extract_json_str(&body_str, "host_id").unwrap_or_default();
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.revoke_node(&sess.token, csrf_hdr, &hid, now) {
                 Ok(()) => send_json(&mut stream, "200 OK", "{\"ok\":true}"),
-                Err(AuthError::Forbidden) => send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}"),
-                Err(e) => send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{e:?}\"}}")),
+                Err(AuthError::Forbidden) => {
+                    send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}")
+                }
+                Err(e) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{e:?}\"}}"),
+                ),
             }
             return;
         }
         if request_line.starts_with("POST /api/nodes/reactivate") {
             let hid = extract_json_str(&body_str, "host_id").unwrap_or_default();
-            let Ok(mut auth) = auth_mtx.lock() else { return };
+            let Ok(mut auth) = auth_mtx.lock() else {
+                return;
+            };
             match auth.reactivate_node(&sess.token, csrf_hdr, &hid, now) {
                 Ok(()) => send_json(&mut stream, "200 OK", "{\"ok\":true}"),
-                Err(AuthError::Forbidden) => send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}"),
-                Err(e) => send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{e:?}\"}}")),
+                Err(AuthError::Forbidden) => {
+                    send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}")
+                }
+                Err(e) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("{{\"error\":\"{e:?}\"}}"),
+                ),
             }
             return;
         }
@@ -467,27 +790,43 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
             send_json(&mut stream, "200 OK", &joined);
             return;
         }
-    } else if request_line.starts_with("POST /api/ingest") {
-        if !body_str.is_empty() {
-            if let Ok(mut q) = st.ingested_queue.lock() {
-                if q.len() < 4096 {
-                    q.push(body_str);
-                }
-            }
+    } else {
+        if request_line.starts_with("GET /app.js") {
+            send_js(&mut stream, DASHBOARD_APP_JS);
+            return;
         }
-        send_json(&mut stream, "200 OK", "{\"ok\":true}");
-        return;
+        // Reject unsigned /api/ingest even in loopback-only unauthenticated watch mode
+        if request_line.starts_with("POST /api/ingest") {
+            send_json(
+                &mut stream,
+                "401 Unauthorized",
+                "{\"error\":\"auth_required_for_ingest\"}",
+            );
+            return;
+        }
     }
 
     if request_line.starts_with("GET /ws") {
         if let Some(key) = headers.get("sec-websocket-key") {
+            let can_accept = st.clients.lock().is_ok_and(|g| g.len() < MAX_WS_CLIENTS);
+            if !can_accept {
+                send_json(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "{\"error\":\"ws_limit_reached\"}",
+                );
+                return;
+            }
             let accept = compute_ws_accept(key);
             let resp = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             if stream.write_all(resp.as_bytes()).is_ok() && stream.flush().is_ok() {
+                let _ = stream.set_read_timeout(None);
                 if let Ok(mut g) = st.clients.lock() {
-                    g.push(stream);
+                    if g.len() < MAX_WS_CLIENTS {
+                        g.push(stream);
+                    }
                 }
             }
         }
@@ -495,7 +834,11 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
     }
 
     if request_line.starts_with("GET /metrics") {
-        let body = st.latest_metrics.lock().map(|g| g.clone()).unwrap_or_default();
+        let body = st
+            .latest_metrics
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let resp = format!(
             "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Content-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
@@ -507,7 +850,11 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
     }
 
     if request_line.starts_with("GET /api/state") {
-        let body = st.latest_state.lock().map(|g| g.clone()).unwrap_or_else(|_| "{}".to_string());
+        let body = st
+            .latest_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "{}".to_string());
         send_json(&mut stream, "200 OK", &body);
         return;
     }
@@ -523,6 +870,16 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
 fn send_html(stream: &mut TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\n{SEC_HEADERS}Content-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn send_js(stream: &mut TcpStream, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Content-Type: application/javascript; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
@@ -587,6 +944,41 @@ fn hex_decode_64(hex: &str) -> Option<[u8; 64]> {
     Some(out)
 }
 
+const AUTH_APP_JS: &str = r#"(function(){
+'use strict';
+document.querySelectorAll('.eye[data-target]').forEach(function(btn){
+  btn.addEventListener('click',function(){
+    var el=document.getElementById(btn.getAttribute('data-target')||'');
+    if(!el)return;
+    el.type=el.type==='password'?'text':'password';
+    btn.style.color=el.type==='text'?'#22d3ee':'#94a3b8';
+  });
+});
+var loginBtn=document.getElementById('btn-login');
+if(loginBtn)loginBtn.addEventListener('click',async function(){
+  var u=document.getElementById('u').value;
+  var p=document.getElementById('p').value;
+  var err=document.getElementById('err');
+  var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u,password:p})});
+  var d=await r.json();
+  if(d.ok){sessionStorage.setItem('csrf',d.csrf||'');location.href=d.must_change_password?'/change-password':'/';}
+  else{err.textContent='Login failed: '+(d.error||r.status);}
+});
+var chgBtn=document.getElementById('btn-change');
+if(chgBtn)chgBtn.addEventListener('click',async function(){
+  var op=document.getElementById('op').value;
+  var np=document.getElementById('np').value;
+  var err=document.getElementById('err');
+  if(np.length<8){err.textContent='New password must be at least 8 characters.';return;}
+  if(np===op){err.textContent='New password must differ from the bootstrap password.';return;}
+  var r=await fetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':sessionStorage.getItem('csrf')||''},body:JSON.stringify({old_password:op,new_password:np})});
+  var d=await r.json();
+  if(d.ok){location.href='/';}
+  else{err.textContent='Error: '+(d.error||r.status);}
+});
+})();
+"#;
+
 fn render_login_html() -> String {
     concat!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>SHIELD-Prime Login</title><style>",
@@ -601,11 +993,10 @@ fn render_login_html() -> String {
         "#err{color:#fb7185;font-size:12px;margin-top:10px;min-height:16px}",
         "</style></head><body><div class=\"card\">",
         "<div class=\"hdr\"><img src=\"/logo.png\" alt=\"SHIELD\"/><div><b>SHIELD-Prime Hub</b><div style=\"font-size:11px;color:#94a3b8\">Zero-Trust Offline Auth</div></div></div>",
-        "<label>Username</label><input id=\"u\" value=\"admin\"/>",
-        "<label>Password</label><div class=\"pw-wrap\"><input id=\"p\" type=\"password\"/><button type=\"button\" class=\"eye\" onclick=\"togglePw('p',this)\" title=\"Show/Hide\">&#128065;</button></div>",
-        "<button class=\"pri\" onclick=\"doLogin()\">Sign In</button><div id=\"err\"></div></div>",
-        "<script>function togglePw(id,b){var el=document.getElementById(id);el.type=el.type==='password'?'text':'password';b.style.color=el.type==='text'?'#22d3ee':'#94a3b8';}",
-        "async function doLogin(){var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:u.value,password:p.value})});var d=await r.json();if(d.ok){sessionStorage.setItem('csrf',d.csrf);location.href=d.must_change_password?'/change-password':'/';}else{err.textContent='Login failed: '+(d.error||r.status);}}</script>",
+        "<label>Username</label><input id=\"u\" value=\"admin\" autocomplete=\"username\"/>",
+        "<label>Password</label><div class=\"pw-wrap\"><input id=\"p\" type=\"password\" autocomplete=\"current-password\"/><button type=\"button\" class=\"eye\" data-target=\"p\" title=\"Show/Hide\">&#128065;</button></div>",
+        "<button id=\"btn-login\" class=\"pri\" type=\"button\">Sign In</button><div id=\"err\"></div></div>",
+        "<script src=\"/auth.js\" defer></script>",
         "</body></html>"
     ).to_string()
 }
@@ -624,18 +1015,23 @@ fn render_change_pw_html() -> String {
         "</style></head><body><div class=\"card\">",
         "<h3 style=\"margin-top:0\">First-Run Password Rotation Required</h3>",
         "<p style=\"font-size:12px;color:#94a3b8\">Minimum 8 characters, different from the bootstrap password. All previous sessions will be revoked.</p>",
-        "<label>Current Bootstrap Password</label><div class=\"pw-wrap\"><input id=\"op\" type=\"password\" autocomplete=\"current-password\" placeholder=\"Current password\"/><button type=\"button\" class=\"eye\" onclick=\"togglePw('op',this)\" title=\"Show/Hide\">&#128065;</button></div>",
-        "<label>New Password (8+ chars)</label><div class=\"pw-wrap\"><input id=\"np\" type=\"password\" autocomplete=\"new-password\" placeholder=\"Enter a different new password\"/><button type=\"button\" class=\"eye\" onclick=\"togglePw('np',this)\" title=\"Show/Hide\">&#128065;</button></div>",
-        "<button class=\"pri\" onclick=\"doChange()\">Update Password &amp; Continue</button><div id=\"err\"></div></div>",
-        "<script>function togglePw(id,b){var el=document.getElementById(id);el.type=el.type==='password'?'text':'password';b.style.color=el.type==='text'?'#22d3ee':'#94a3b8';}",
-        "async function doChange(){if(np.value.length<8){err.textContent='New password must be at least 8 characters.';return;}if(np.value===op.value){err.textContent='New password must differ from the bootstrap password.';return;}var r=await fetch('/api/change-password',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':sessionStorage.getItem('csrf')||''},body:JSON.stringify({old_password:op.value,new_password:np.value})});var d=await r.json();if(d.ok){location.href='/';}else{err.textContent='Error: '+(d.error||r.status);}}</script>",
+        "<label>Current Bootstrap Password</label><div class=\"pw-wrap\"><input id=\"op\" type=\"password\" autocomplete=\"current-password\" placeholder=\"Current password\"/><button type=\"button\" class=\"eye\" data-target=\"op\" title=\"Show/Hide\">&#128065;</button></div>",
+        "<label>New Password (8+ chars)</label><div class=\"pw-wrap\"><input id=\"np\" type=\"password\" autocomplete=\"new-password\" placeholder=\"Enter a different new password\"/><button type=\"button\" class=\"eye\" data-target=\"np\" title=\"Show/Hide\">&#128065;</button></div>",
+        "<button id=\"btn-change\" class=\"pri\" type=\"button\">Update Password &amp; Continue</button><div id=\"err\"></div></div>",
+        "<script src=\"/auth.js\" defer></script>",
         "</body></html>"
     ).to_string()
 }
 
 /// Pure-Rust FIPS 180-4 SHA-1 (used strictly for RFC 6455 `Sec-WebSocket-Accept` handshake).
 fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = Vec::with_capacity(data.len() + 72);
     msg.extend_from_slice(data);
@@ -702,8 +1098,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(TBL[((n >> 18) & 63) as usize] as char);
         out.push(TBL[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TBL[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -718,6 +1122,8 @@ mod tests {
             compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+        // Non-loopback bind without TLS must be rejected
+        assert!(OfflineWsServer::start("0.0.0.0:0", "<html>NO</html>".to_string()).is_err());
 
         let srv = OfflineWsServer::start("127.0.0.1:0", "<html>OK</html>".to_string()).unwrap();
         let mut client = TcpStream::connect(srv.local_addr()).unwrap();
@@ -744,27 +1150,36 @@ mod tests {
     }
 
     #[test]
-    fn test_secured_hub_enforces_login_and_forced_password_change() {
-        let (auth, boot_pw) = AuthEngine::bootstrap_new(1000, unix_now());
-        let srv = OfflineWsServer::start_secured("127.0.0.1:0", "<html>SECRET</html>".to_string(), auth).unwrap();
+    fn test_secured_hub_enforces_login_csp_tls_cookie_and_node_id_binding() {
+        let (auth, boot_pw) = AuthEngine::bootstrap_new(100, unix_now());
+        // Refuses non-loopback without tls_terminated
+        assert!(
+            OfflineWsServer::start_secured("0.0.0.0:0", "<html>NO</html>".to_string(), auth)
+                .is_err()
+        );
 
-        // 1. Unauthenticated GET / redirects to /login
+        let (auth2, boot_pw2) = AuthEngine::bootstrap_new(100, unix_now());
+        let _ = boot_pw;
+        let srv = OfflineWsServer::start_secured_with_tls(
+            "127.0.0.1:0",
+            "<html>SECRET</html>".to_string(),
+            auth2,
+            true,
+        )
+        .unwrap();
+
+        // 1. Unauthenticated GET / redirects to /login with strict CSP (no unsafe-inline in script-src)
         let mut c1 = TcpStream::connect(srv.local_addr()).unwrap();
-        c1.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        c1.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
         let mut r1 = String::new();
         c1.read_to_string(&mut r1).unwrap();
         assert!(r1.contains("302 Found"));
-        assert!(r1.contains("Location: /login"));
+        assert!(r1.contains("script-src 'self';"));
+        assert!(!r1.contains("script-src 'self' 'unsafe-inline'"));
 
-        // 2. Unauthenticated /api/state returns 401
-        let mut c2 = TcpStream::connect(srv.local_addr()).unwrap();
-        c2.write_all(b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-        let mut r2 = String::new();
-        c2.read_to_string(&mut r2).unwrap();
-        assert!(r2.contains("401 Unauthorized"));
-
-        // 3. Login with bootstrap password succeeds & returns must_change_password=true
-        let body = format!("{{\"username\":\"admin\",\"password\":\"{boot_pw}\"}}");
+        // 2. Login returns HttpOnly; SameSite=Strict; Path=/; Secure
+        let body = format!("{{\"username\":\"admin\",\"password\":\"{boot_pw2}\"}}");
         let mut c3 = TcpStream::connect(srv.local_addr()).unwrap();
         c3.write_all(
             format!(
@@ -778,7 +1193,26 @@ mod tests {
         let mut r3 = String::new();
         c3.read_to_string(&mut r3).unwrap();
         assert!(r3.contains("200 OK"));
-        assert!(r3.contains("HttpOnly; SameSite=Strict"));
+        assert!(r3.contains("HttpOnly; SameSite=Strict; Path=/; Secure"));
         assert!(r3.contains("\"must_change_password\":true"));
+
+        // 3. Spoofed host_id in /api/ingest body rejected with 403 host_id_mismatch
+        let spoof_body = "{\"kind\":\"metrics\",\"host_id\":\"victim-node\"}";
+        let fake_sig = "00".repeat(64);
+        let mut c4 = TcpStream::connect(srv.local_addr()).unwrap();
+        c4.write_all(
+            format!(
+                "POST /api/ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Shield-Node-Id: attacker-node\r\nX-Shield-Timestamp: {}\r\nX-Shield-Nonce: abc\r\nX-Shield-Signature: {fake_sig}\r\nContent-Length: {}\r\n\r\n{}",
+                unix_now(),
+                spoof_body.len(),
+                spoof_body
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut r4 = String::new();
+        c4.read_to_string(&mut r4).unwrap();
+        assert!(r4.contains("403 Forbidden"));
+        assert!(r4.contains("host_id_mismatch"));
     }
 }

@@ -94,7 +94,13 @@ impl EntityStore {
         self.index.get(&entity_id).map(|&idx| &self.slots[idx])
     }
 
-    pub fn create_or_get(&mut self, entity_id: u64, kind: EntityKind, now_ns: u64, ttl_ns: u64) -> Option<usize> {
+    pub fn create_or_get(
+        &mut self,
+        entity_id: u64,
+        kind: EntityKind,
+        now_ns: u64,
+        ttl_ns: u64,
+    ) -> Option<usize> {
         if let Some(&idx) = self.index.get(&entity_id) {
             return Some(idx);
         }
@@ -185,7 +191,12 @@ pub struct EsdrRouter {
 }
 
 impl EsdrRouter {
-    pub fn new(risk_threshold: f32, novelty_threshold: f32, bucket_capacity: u32, audit_seed: u64) -> Self {
+    pub fn new(
+        risk_threshold: f32,
+        novelty_threshold: f32,
+        bucket_capacity: u32,
+        audit_seed: u64,
+    ) -> Self {
         Self {
             risk_threshold,
             novelty_threshold,
@@ -198,7 +209,9 @@ impl EsdrRouter {
     #[inline]
     fn audit_2pct(&self, event_id: u64) -> bool {
         // Fast SplitMix64 keyed mixing (deterministic cryptographic-grade 2% audit slot)
-        let mut z = event_id.wrapping_add(self.audit_seed).wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = event_id
+            .wrapping_add(self.audit_seed)
+            .wrapping_add(0x9e3779b97f4a7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z ^= z >> 31;
@@ -221,7 +234,10 @@ impl EsdrRouter {
         if !wants_deep {
             return RouteDecision::FastOnly;
         }
-        let tokens = self.buckets.entry(entity_id).or_insert(self.bucket_capacity);
+        let tokens = self
+            .buckets
+            .entry(entity_id)
+            .or_insert(self.bucket_capacity);
         if *tokens > 0 {
             *tokens -= 1;
             RouteDecision::EscalateDeep
@@ -293,7 +309,9 @@ mod tests {
     fn test_passport_size_and_slow_state_quarantine() {
         assert_eq!(size_of::<EntityPassport>(), 256);
         let mut store = EntityStore::with_capacity(1024);
-        store.create_or_get(100, EntityKind::Process, 1_000, 60_000).unwrap();
+        store
+            .create_or_get(100, EntityKind::Process, 1_000, 60_000)
+            .unwrap();
 
         // Warm up with 10 benign events
         let benign_fast = [40i8; 128];
@@ -315,7 +333,9 @@ mod tests {
     #[test]
     fn test_fork_and_flow_close_isolation() {
         let mut store = EntityStore::with_capacity(16);
-        store.create_or_get(1, EntityKind::Process, 10, 1000).unwrap();
+        store
+            .create_or_get(1, EntityKind::Process, 10, 1000)
+            .unwrap();
         store.create_or_get(2, EntityKind::Flow, 11, 1000).unwrap();
         store.update_state(1, &[50i8; 128], 0.01, false, 12);
 

@@ -104,7 +104,9 @@ impl RulePack {
                     .trim()
                     .to_string();
                 if id.is_empty() {
-                    return Err(RulePackError::ParseError("empty YARA rule name".to_string()));
+                    return Err(RulePackError::ParseError(
+                        "empty YARA rule name".to_string(),
+                    ));
                 }
                 let mut mitre = String::new();
                 let mut severity = 2u8;
@@ -142,7 +144,9 @@ impl RulePack {
                     }
                 }
                 if !closed {
-                    return Err(RulePackError::ParseError(format!("unclosed YARA rule: {id}")));
+                    return Err(RulePackError::ParseError(format!(
+                        "unclosed YARA rule: {id}"
+                    )));
                 }
                 if !patterns.is_empty() {
                     rules.push(CompiledRule {
@@ -220,7 +224,10 @@ impl RulePack {
                         }
                     } else if let Some((k, v)) = line.split_once(':') {
                         let val = unquote(v.trim());
-                        if !val.is_empty() && !k.starts_with("selection") && !k.starts_with("filter") {
+                        if !val.is_empty()
+                            && !k.starts_with("selection")
+                            && !k.starts_with("filter")
+                        {
                             if k.ends_with("|re") {
                                 patterns.push(CompiledPattern::Regex {
                                     pattern: val,
@@ -251,7 +258,9 @@ impl RulePack {
                 } else if !title.is_empty() {
                     title.replace(' ', "_")
                 } else {
-                    return Err(RulePackError::ParseError("Sigma rule missing id/title".to_string()));
+                    return Err(RulePackError::ParseError(
+                        "Sigma rule missing id/title".to_string(),
+                    ));
                 };
                 rules.push(CompiledRule {
                     id: final_id,
@@ -282,9 +291,13 @@ impl RulePack {
             if !line.starts_with("alert ") && !line.starts_with("drop ") {
                 continue;
             }
-            let Some(lparen) = line.find('(') else { continue };
+            let Some(lparen) = line.find('(') else {
+                continue;
+            };
             let Some(rparen) = line.rfind(')') else {
-                return Err(RulePackError::ParseError("unclosed Suricata rule options".to_string()));
+                return Err(RulePackError::ParseError(
+                    "unclosed Suricata rule options".to_string(),
+                ));
             };
             let opts = &line[lparen + 1..rparen];
             let mut msg = String::new();
@@ -320,13 +333,20 @@ impl RulePack {
                 } else if let Some(val) = p.strip_prefix("pcre:") {
                     if let Some(q) = extract_quoted(val) {
                         let (pat, nocase) = parse_slash_regex(q);
-                        patterns.push(CompiledPattern::Regex { pattern: pat, nocase });
+                        patterns.push(CompiledPattern::Regex {
+                            pattern: pat,
+                            nocase,
+                        });
                     }
                 }
             }
             if !patterns.is_empty() {
                 let id = if sid.is_empty() {
-                    if msg.is_empty() { "SURICATA-RULE".to_string() } else { msg }
+                    if msg.is_empty() {
+                        "SURICATA-RULE".to_string()
+                    } else {
+                        msg
+                    }
                 } else if msg.is_empty() {
                     format!("SID-{sid}")
                 } else {
@@ -427,7 +447,9 @@ impl RulePack {
                 1 => CompiledRuleKind::SigmaText,
                 2 => CompiledRuleKind::SuricataPayload,
                 other => {
-                    return Err(RulePackError::ParseError(format!("unknown rule kind tag: {other}")));
+                    return Err(RulePackError::ParseError(format!(
+                        "unknown rule kind tag: {other}"
+                    )));
                 }
             };
             let condition = if raw[pos + 1] == 0 {
@@ -450,7 +472,9 @@ impl RulePack {
                     if pos + 4 > raw.len() {
                         return Err(RulePackError::TruncatedData);
                     }
-                    let p_len = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+                    let p_len =
+                        u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
+                            as usize;
                     pos += 4;
                     if pos + p_len > raw.len() {
                         return Err(RulePackError::TruncatedData);
@@ -468,7 +492,12 @@ impl RulePack {
                             if pos + 4 > raw.len() {
                                 return Err(RulePackError::TruncatedData);
                             }
-                            let p_len = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+                            let p_len = u32::from_le_bytes([
+                                raw[pos],
+                                raw[pos + 1],
+                                raw[pos + 2],
+                                raw[pos + 3],
+                            ]) as usize;
                             pos += 4;
                             if pos + p_len > raw.len() {
                                 return Err(RulePackError::TruncatedData);
@@ -485,7 +514,12 @@ impl RulePack {
                             if pos + 4 > raw.len() {
                                 return Err(RulePackError::TruncatedData);
                             }
-                            let w_len = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
+                            let w_len = u32::from_le_bytes([
+                                raw[pos],
+                                raw[pos + 1],
+                                raw[pos + 2],
+                                raw[pos + 3],
+                            ]) as usize;
                             pos += 4;
                             let mut wpat = Vec::with_capacity(w_len.min(4096));
                             for _ in 0..w_len {
@@ -516,7 +550,9 @@ impl RulePack {
                             patterns.push(CompiledPattern::Regex { pattern, nocase });
                         }
                         other => {
-                            return Err(RulePackError::ParseError(format!("unknown pattern tag: {other}")));
+                            return Err(RulePackError::ParseError(format!(
+                                "unknown pattern tag: {other}"
+                            )));
                         }
                     }
                 }
@@ -587,7 +623,11 @@ impl RulePack {
     }
 }
 
-fn evaluate_patterns(haystack: &[u8], patterns: &[CompiledPattern], cond: MatchCondition) -> Option<usize> {
+fn evaluate_patterns(
+    haystack: &[u8],
+    patterns: &[CompiledPattern],
+    cond: MatchCondition,
+) -> Option<usize> {
     if patterns.is_empty() {
         return None;
     }
@@ -605,7 +645,9 @@ fn evaluate_patterns(haystack: &[u8], patterns: &[CompiledPattern], cond: MatchC
                 if p.is_empty() || haystack.len() < p.len() {
                     None
                 } else {
-                    haystack.windows(p.len()).position(|w| w.eq_ignore_ascii_case(p))
+                    haystack
+                        .windows(p.len())
+                        .position(|w| w.eq_ignore_ascii_case(p))
                 }
             }
             CompiledPattern::WildcardHex(wp) => {
@@ -613,7 +655,9 @@ fn evaluate_patterns(haystack: &[u8], patterns: &[CompiledPattern], cond: MatchC
                     None
                 } else {
                     haystack.windows(wp.len()).position(|w| {
-                        w.iter().zip(wp.iter()).all(|(&b, &ob)| ob.is_none_or(|x| b == x))
+                        w.iter()
+                            .zip(wp.iter())
+                            .all(|(&b, &ob)| ob.is_none_or(|x| b == x))
                     })
                 }
             }
@@ -642,7 +686,9 @@ fn parse_yara_patterns(rhs: &str) -> Result<Vec<CompiledPattern>, RulePackError>
         let ascii = after_quote.contains("ascii") || !wide;
         if ascii {
             if nocase {
-                out.push(CompiledPattern::LiteralNocase(q.to_ascii_lowercase().into_bytes()));
+                out.push(CompiledPattern::LiteralNocase(
+                    q.to_ascii_lowercase().into_bytes(),
+                ));
             } else {
                 out.push(CompiledPattern::Literal(q.as_bytes().to_vec()));
             }
@@ -664,7 +710,10 @@ fn parse_yara_patterns(rhs: &str) -> Result<Vec<CompiledPattern>, RulePackError>
     if rhs.starts_with('/') {
         let (pat, nocase) = parse_slash_regex(rhs);
         if !pat.is_empty() {
-            out.push(CompiledPattern::Regex { pattern: pat, nocase });
+            out.push(CompiledPattern::Regex {
+                pattern: pat,
+                nocase,
+            });
         }
         return Ok(out);
     }
@@ -676,7 +725,9 @@ fn parse_yara_patterns(rhs: &str) -> Result<Vec<CompiledPattern>, RulePackError>
                 continue;
             }
             if tok.len() != 2 {
-                return Err(RulePackError::ParseError(format!("invalid hex token: {tok}")));
+                return Err(RulePackError::ParseError(format!(
+                    "invalid hex token: {tok}"
+                )));
             }
             let b = u8::from_str_radix(tok, 16)
                 .map_err(|_| RulePackError::ParseError(format!("non-hex byte: {tok}")))?;
@@ -705,7 +756,10 @@ fn parse_slash_regex(raw: &str) -> (String, bool) {
 fn escape_regex_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if matches!(ch, '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '^' | '$' | '|' | '\\') {
+        if matches!(
+            ch,
+            '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '^' | '$' | '|' | '\\'
+        ) {
             out.push('\\');
         }
         out.push(ch);
@@ -742,7 +796,8 @@ fn regex_find_branch(haystack: &[u8], branch: &str, nocase: bool) -> Option<usiz
         }
         return None;
     }
-    (0..=haystack.len()).find(|&start| regex_match_here(haystack, start, &tokens, 0, nocase, anchored_end, 0))
+    (0..=haystack.len())
+        .find(|&start| regex_match_here(haystack, start, &tokens, 0, nocase, anchored_end, 0))
 }
 
 #[derive(Clone)]
@@ -752,7 +807,10 @@ enum ReAtom {
     Digit,
     Word,
     Space,
-    Class { negated: bool, ranges: Vec<(u8, u8)> },
+    Class {
+        negated: bool,
+        ranges: Vec<(u8, u8)>,
+    },
 }
 
 #[derive(Clone)]
@@ -801,9 +859,18 @@ fn tokenize_regex(pat: &str) -> Vec<ReToken> {
         i += 1;
         let (min, max) = if i < bytes.len() {
             match bytes[i] {
-                b'*' => { i += 1; (0, usize::MAX) }
-                b'+' => { i += 1; (1, usize::MAX) }
-                b'?' => { i += 1; (0, 1) }
+                b'*' => {
+                    i += 1;
+                    (0, usize::MAX)
+                }
+                b'+' => {
+                    i += 1;
+                    (1, usize::MAX)
+                }
+                b'?' => {
+                    i += 1;
+                    (0, 1)
+                }
                 _ => (1, 1),
             }
         } else {
@@ -818,7 +885,11 @@ fn atom_matches(atom: &ReAtom, b: u8, nocase: bool) -> bool {
     match atom {
         ReAtom::Any => b != b'\n',
         ReAtom::Lit(c) => {
-            if nocase { b.eq_ignore_ascii_case(c) } else { b == *c }
+            if nocase {
+                b.eq_ignore_ascii_case(c)
+            } else {
+                b == *c
+            }
         }
         ReAtom::Digit => b.is_ascii_digit(),
         ReAtom::Word => b.is_ascii_alphanumeric() || b == b'_',
@@ -833,7 +904,11 @@ fn atom_matches(atom: &ReAtom, b: u8, nocase: bool) -> bool {
                 };
                 bl >= l && bl <= h
             });
-            if *negated { !hit } else { hit }
+            if *negated {
+                !hit
+            } else {
+                hit
+            }
         }
     }
 }
@@ -865,7 +940,15 @@ fn regex_match_here(
         return false;
     }
     for k in (tok.min..=max_match).rev() {
-        if regex_match_here(haystack, hpos + k, tokens, tpos + 1, nocase, anchored_end, depth + 1) {
+        if regex_match_here(
+            haystack,
+            hpos + k,
+            tokens,
+            tpos + 1,
+            nocase,
+            anchored_end,
+            depth + 1,
+        ) {
             return true;
         }
     }
@@ -879,16 +962,21 @@ fn parse_suricata_content(raw: &str) -> Result<Vec<u8>, RulePackError> {
     while i < bytes.len() {
         if bytes[i] == b'|' {
             let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'|') else {
-                return Err(RulePackError::ParseError("unclosed |hex| in Suricata content".to_string()));
+                return Err(RulePackError::ParseError(
+                    "unclosed |hex| in Suricata content".to_string(),
+                ));
             };
             let hex_part = std::str::from_utf8(&bytes[i + 1..i + 1 + rel_end])
                 .map_err(|_| RulePackError::ParseError("non-utf8 hex escape".to_string()))?;
             for tok in hex_part.split_whitespace() {
                 if tok.len() != 2 {
-                    return Err(RulePackError::ParseError(format!("invalid Suricata hex token: {tok}")));
+                    return Err(RulePackError::ParseError(format!(
+                        "invalid Suricata hex token: {tok}"
+                    )));
                 }
-                let b = u8::from_str_radix(tok, 16)
-                    .map_err(|_| RulePackError::ParseError(format!("non-hex Suricata byte: {tok}")))?;
+                let b = u8::from_str_radix(tok, 16).map_err(|_| {
+                    RulePackError::ParseError(format!("non-hex Suricata byte: {tok}"))
+                })?;
                 out.push(b);
             }
             i += rel_end + 2;
@@ -1006,12 +1094,24 @@ alert tcp any any -> any any (msg:"ET MALWARE Beacon Magic"; content:"|DE AD BE 
     #[test]
     fn test_rule_compiler_error_paths_and_all_condition_rejection() {
         // Malformed YARA hex
-        assert!(RulePack::compile_yara("rule Bad {\nstrings:\n  $a = { ZZ }\ncondition:\n  any of them\n}").is_err());
+        assert!(RulePack::compile_yara(
+            "rule Bad {\nstrings:\n  $a = { ZZ }\ncondition:\n  any of them\n}"
+        )
+        .is_err());
         // Unclosed Suricata |hex|
-        assert!(RulePack::compile_suricata(r#"alert tcp any any -> any any (msg:"bad"; content:"|DE AD"; sid:1;)"#).is_err());
+        assert!(RulePack::compile_suricata(
+            r#"alert tcp any any -> any any (msg:"bad"; content:"|DE AD"; sid:1;)"#
+        )
+        .is_err());
         // Invalid SHRL magic/version/truncation
-        assert_eq!(RulePack::from_bytes(b"NOPE000000"), Err(RulePackError::InvalidMagic));
-        assert_eq!(RulePack::from_bytes(b"SHRL"), Err(RulePackError::TruncatedData));
+        assert_eq!(
+            RulePack::from_bytes(b"NOPE000000"),
+            Err(RulePackError::InvalidMagic)
+        );
+        assert_eq!(
+            RulePack::from_bytes(b"SHRL"),
+            Err(RulePackError::TruncatedData)
+        );
 
         // MatchCondition::All must NOT trigger if only 1 of 2 patterns matches
         let sigma = "title: TwoPat\nid: S2\nlevel: medium\ndetection:\n  selection:\n    - \"alpha\"\n    - \"beta\"\n  condition: all of selection\n";

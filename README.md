@@ -197,7 +197,7 @@ All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` 
 ## 🧪 Test Suite, 10k Fuzzing & Real Linux Server Verification
 
 ### Workspace Test & Deterministic Fuzzing Matrix (`29 / 29 PASS`)
-Every crate is verified with `cargo clippy --all-targets --all-features -- -D warnings` (`0` warnings) and `cargo test --release --workspace` (`32 passed, 0 failed`):
+Every crate is verified with `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings` (`0` warnings), and `cargo test --release --workspace --locked` (`34 passed, 0 failed`):
 
 | Suite | Tests | Scope & Adversarial Coverage |
 | :--- | :---: | :--- |
@@ -242,30 +242,33 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Matched rule IDs & MITRE ATT&CK tags** (`rules=[SIG-REV@0x0]`, `T1059.004`)
 - **Enforcement result** (`AlertOnly` or `QUARANTINED -> /quarantine/...`)
 
-#### Multi-Host Zero-Trust Hub (`hub` + `enroll`) & First-Run Default Credentials
-- **Default Username:** `admin`
-- **Default Initial Password:** `SHIELD-Prime-Init!` *(forced to be changed on first login at `/change-password`, minimum 8 characters and different from the initial password)*
-- **Production Random Bootstrap (Optional):** Set `SHIELD_RANDOM_BOOTSTRAP=1` before starting `hub` or `watch --auth` to generate a random 20-character one-time password from `/dev/urandom` instead of the default initial password.
-- **How to Reset Admin Password / Clear Brute-Force Lockout (`429 locked_out`):**
-  1. Stop the running `shield-cli hub` or `shield-cli watch --auth` process (or `docker compose restart shield-hub`).
-  2. Start it again — the `admin` account resets to `SHIELD-Prime-Init!` (or a fresh random 20-char password if `SHIELD_RANDOM_BOOTSTRAP=1` is set) with `must_change_password = true` and cleared rate-limit lockouts.
-  3. Open `http://127.0.0.1:8787/login`, sign in with `admin` / `SHIELD-Prime-Init!`, and set your new password on `/change-password`. *(Note: after 5 wrong login attempts within 5 minutes, IP/user lockout lasts 15 minutes unless the service is restarted.)*
+#### Multi-Host Zero-Trust Hub (`hub` + `enroll`) & Persistent First-Run Bootstrap
+- **No Hardcoded Default Password:** On first launch against a new `<out_dir>`, `hub` or `watch --auth` generates a cryptographically random 20-character one-time password for `admin` from `/dev/urandom`, writes it with `0600` permissions to `<out_dir>/bootstrap.secret`, and persists encrypted hashes, enrolled/revoked nodes, and the audit chain in `<out_dir>/auth_state.v1` (`0600`).
+- **Durable Across Restarts:** Restarting the Hub reloads `<out_dir>/auth_state.v1` and **preserves** all users, rotated passwords, node revocations, and audit history without opening a new bootstrap. Once `admin` rotates its password on `/change-password`, `<out_dir>/bootstrap.secret` is automatically deleted.
+- **TLS & Safe Bind Enforcement:** Non-loopback binds (`0.0.0.0:8787`) are refused unless `--tls-terminated` is passed (behind a TLS-terminating reverse proxy such as nginx/Caddy/Envoy, enabling `Secure` cookies). Plaintext agent shipping to non-loopback hosts is refused unless an SSH reverse tunnel / loopback is used (or `--allow-insecure-http` is explicitly passed).
+- **Explicit Trust Root (`--key` Required):** Production binaries contain **no** embedded default signing or verification keys. Always generate your own Ed25519 keypair via `shield-cli keygen` (`0600` seed) and pass `--key <pub.hex>` explicitly.
+- **Honest Runtime Scope Notes:**
+  - `--live-linux` performs periodic user-space polling (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs). Companion CO-RE eBPF C source is included in `crates/shield-sensors-linux/ebpf/shield_probe.bpf.c` for future kernel loader integration and is not auto-loaded by the CLI yet.
+  - Agent ingest authentication uses `Ed25519` + `timestamp` + anti-replay `nonce` with verified `X-Shield-Node-Id` body binding; `PQ-WOTS+` public roots are pinned at enrollment as an experimental primitive (not full NIST FIPS 205 SLH-DSA).
+  - SIMD NEON intrinsics accelerate `aarch64` builds (`Apple M4 Max` table above); `x86_64` builds use portable scalar loops (see the Linux `x86_64` verification table above).
 
 ```bash
-# 1. Start the Hub (prints the one-time 20-char bootstrap password for 'admin')
+# 1. Start the Hub on loopback (first run writes one-time admin secret to ./hub_data/bootstrap.secret [0600])
 ./target/release/shield-cli hub --bind 127.0.0.1:8787 ./hub_data
+cat ./hub_data/bootstrap.secret
 
-# 2. Log in at http://127.0.0.1:8787/login -> forced redirect to /change-password
+# 2. Log in at http://127.0.0.1:8787/login -> forced redirect to /change-password (deletes bootstrap.secret)
 # 3. Open the "Connect Nodes & Fleet" tab (or POST /api/nodes/invite) to create a one-time invite token
-# 4. Enroll a remote machine (generates Ed25519 + PQ-WOTS+ keys locally):
-./target/release/shield-cli enroll --hub 10.0.1.10:8787 --token <ONE_TIME_INVITE> --tag prod-db-01 ./node_keys
+# 4. Enroll a remote machine through loopback/SSH tunnel (writes 0600 node.ed25519.seed):
+./target/release/shield-cli enroll --hub 127.0.0.1:18787 --token <ONE_TIME_INVITE> --tag prod-db-01 ./node_keys
 
 # 5. Stream LIVE Linux host telemetry (/proc, /proc/net/tcp, /tmp, /dev/shm, and readable auth/audit logs) to the Hub:
 ./target/release/shield-cli watch \
+  --key ./prod.pub \
   --live-linux \
   --tail-log /var/log/auth.log \
   --tag prod-db-01 \
-  --ship-to 10.0.1.10:8787 \
+  --ship-to 127.0.0.1:18787 \
   --node-keys ./node_keys \
   --cycles 0 \
   --interval-ms 5000 \

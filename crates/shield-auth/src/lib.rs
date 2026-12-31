@@ -7,11 +7,10 @@ pub mod pq_wots;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use shield_bundle::{ed25519, hex_encode, sha256};
 
-/// Default initial bootstrap password (must be rotated on first login at `/change-password`).
-pub const DEFAULT_BOOTSTRAP_PASSWORD: &str = "SHIELD-Prime-Init!";
 /// OWASP 2024+ recommended iteration count for `PBKDF2-HMAC-SHA256`.
 pub const DEFAULT_PBKDF2_ITERS: u32 = 600_000;
 /// Session idle timeout (15 minutes).
@@ -22,6 +21,15 @@ pub const SESSION_MAX_TTL_SECS: u64 = 8 * 3600;
 pub const INGEST_MAX_SKEW_SECS: u64 = 60;
 /// Replay nonce retention window (120 seconds).
 pub const NONCE_WINDOW_SECS: u64 = 120;
+/// Hard bounds to prevent memory/CPU exhaustion DoS.
+pub const MAX_USERNAME_LEN: usize = 64;
+pub const MAX_PASSWORD_LEN: usize = 128;
+pub const MAX_USERS: usize = 1024;
+pub const MAX_SESSIONS: usize = 1024;
+pub const MAX_RATE_ENTRIES: usize = 4096;
+pub const MAX_INVITES: usize = 256;
+pub const MAX_NODES: usize = 4096;
+pub const MAX_NONCES: usize = 16_384;
 
 /// RBAC roles enforcing least privilege.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +96,10 @@ pub enum AuthError {
     InvalidSignature,
     CannotRemoveLastAdmin,
     UserExists,
+    InputTooLong,
+    QuotaExceeded,
+    RngUnavailable,
+    PersistenceError,
 }
 
 impl fmt::Display for AuthError {
@@ -164,6 +176,7 @@ struct RateState {
 /// Complete offline Authentication, RBAC, Zero-Trust Node Registry, and SHA-256 Admin Audit Engine.
 pub struct AuthEngine {
     pbkdf2_iters: u32,
+    state_dir: Option<PathBuf>,
     users: HashMap<String, UserRecord>,
     sessions: HashMap<String, Session>,
     rate_limits: HashMap<String, RateState>,
@@ -175,21 +188,62 @@ pub struct AuthEngine {
 }
 
 impl AuthEngine {
-    /// Initializes an [`AuthEngine`] with a random 20-character bootstrap password for `admin`
+    /// Loads persisted auth/node/audit state from `state_dir/auth_state.v1` if it exists;
+    /// otherwise performs a one-time CSPRNG bootstrap for `admin`, writes the secret to
+    /// `state_dir/bootstrap.secret` (`0600`), and returns `(engine, Some(one_time_password))`.
+    /// Subsequent restarts return `(engine, None)` and preserve all users, nodes, revocations, and audit logs.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::PersistenceError`] or [`AuthError::RngUnavailable`] on I/O or CSPRNG failure.
+    pub fn load_or_bootstrap(
+        state_dir: &Path,
+        pbkdf2_iters: u32,
+        now_sec: u64,
+    ) -> Result<(Self, Option<String>), AuthError> {
+        create_private_dir(state_dir)?;
+        let state_file = state_dir.join("auth_state.v1");
+        if state_file.exists() {
+            let engine = Self::load_state_file(&state_file, state_dir.to_path_buf(), pbkdf2_iters)?;
+            return Ok((engine, None));
+        }
+        let bootstrap_pw = random_password_20()?;
+        let mut engine =
+            Self::bootstrap_with_password_checked(pbkdf2_iters, &bootstrap_pw, now_sec)?;
+        engine.state_dir = Some(state_dir.to_path_buf());
+        engine.save_state()?;
+        let secret_file = state_dir.join("bootstrap.secret");
+        write_private_file(
+            &secret_file,
+            format!("username=admin\nbootstrap_password={bootstrap_pw}\n").as_bytes(),
+        )?;
+        Ok((engine, Some(bootstrap_pw)))
+    }
+
+    /// Initializes an in-memory [`AuthEngine`] with a random 20-character bootstrap password for `admin`
     /// (`must_change_password = true`), returning `(engine, one_time_bootstrap_password)`.
     #[must_use]
     pub fn bootstrap_new(pbkdf2_iters: u32, now_sec: u64) -> (Self, String) {
-        let bootstrap_pw = random_password_20();
+        let bootstrap_pw = random_password_20().expect("CSPRNG /dev/urandom unavailable");
         let engine = Self::bootstrap_with_password(pbkdf2_iters, &bootstrap_pw, now_sec);
         (engine, bootstrap_pw)
     }
 
-    /// Initializes an [`AuthEngine`] with a specified initial bootstrap password for `admin`
-    /// (`must_change_password = true`).
+    /// Initializes an in-memory [`AuthEngine`] with a specified initial bootstrap password for `admin`
+    /// (`must_change_password = true`). Intended for tests; production code must use [`Self::load_or_bootstrap`].
     #[must_use]
     pub fn bootstrap_with_password(pbkdf2_iters: u32, bootstrap_pw: &str, now_sec: u64) -> Self {
+        Self::bootstrap_with_password_checked(pbkdf2_iters, bootstrap_pw, now_sec)
+            .expect("CSPRNG /dev/urandom unavailable")
+    }
+
+    fn bootstrap_with_password_checked(
+        pbkdf2_iters: u32,
+        bootstrap_pw: &str,
+        now_sec: u64,
+    ) -> Result<Self, AuthError> {
         let mut engine = Self {
             pbkdf2_iters,
+            state_dir: None,
             users: HashMap::new(),
             sessions: HashMap::new(),
             rate_limits: HashMap::new(),
@@ -199,7 +253,7 @@ impl AuthEngine {
             audit_prev_hash: [0u8; 32],
             audit_entries: Vec::new(),
         };
-        let salt = random_bytes_16();
+        let salt = try_random_bytes_16()?;
         let pw_hash = pbkdf2_hmac_sha256(bootstrap_pw.as_bytes(), &salt, pbkdf2_iters);
         engine.users.insert(
             "admin".to_string(),
@@ -214,13 +268,154 @@ impl AuthEngine {
             },
         );
         engine.record_audit("SYSTEM", "BOOTSTRAP_ADMIN", "admin", now_sec);
-        engine
+        Ok(engine)
+    }
+
+    fn save_state(&self) -> Result<(), AuthError> {
+        let Some(ref dir) = self.state_dir else {
+            return Ok(());
+        };
+        let mut out = String::new();
+        out.push_str("SHIELD_AUTH_STATE_V1\n");
+        let mut users: Vec<&UserRecord> = self.users.values().collect();
+        users.sort_by(|a, b| a.username.cmp(&b.username));
+        for u in users {
+            out.push_str(&format!(
+                "USER|{}|{}|{}|{}|{}|{}|{}\n",
+                hex_encode(u.username.as_bytes()),
+                u.role.as_str(),
+                hex_encode(&u.salt),
+                hex_encode(&u.pw_hash),
+                u.pbkdf2_iters,
+                u8::from(u.must_change_password),
+                u8::from(u.disabled)
+            ));
+        }
+        let mut nodes: Vec<&EnrolledNode> = self.nodes.values().collect();
+        nodes.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+        for n in nodes {
+            let st = match n.status {
+                NodeStatus::Active => "Active",
+                NodeStatus::Revoked => "Revoked",
+            };
+            out.push_str(&format!(
+                "NODE|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                hex_encode(n.host_id.as_bytes()),
+                hex_encode(n.hostname.as_bytes()),
+                hex_encode(n.env_tag.as_bytes()),
+                hex_encode(&n.ed25519_pub),
+                hex_encode(&n.pq_pub_root),
+                hex_encode(&n.pq_pub_seed),
+                st,
+                n.enrolled_at
+            ));
+        }
+        out.push_str(&format!(
+            "AUDIT_TIP|{}\n",
+            hex_encode(&self.audit_prev_hash)
+        ));
+        for entry in &self.audit_entries {
+            out.push_str(&format!("AUDIT|{}\n", hex_encode(entry.as_bytes())));
+        }
+        let tmp = dir.join("auth_state.v1.tmp");
+        let dst = dir.join("auth_state.v1");
+        write_private_file(&tmp, out.as_bytes())?;
+        std::fs::rename(&tmp, &dst).map_err(|_| AuthError::PersistenceError)?;
+        Ok(())
+    }
+
+    fn load_state_file(
+        path: &Path,
+        state_dir: PathBuf,
+        pbkdf2_iters: u32,
+    ) -> Result<Self, AuthError> {
+        let text = std::fs::read_to_string(path).map_err(|_| AuthError::PersistenceError)?;
+        let mut engine = Self {
+            pbkdf2_iters,
+            state_dir: Some(state_dir),
+            users: HashMap::new(),
+            sessions: HashMap::new(),
+            rate_limits: HashMap::new(),
+            invites: HashMap::new(),
+            nodes: HashMap::new(),
+            seen_nonces: HashMap::new(),
+            audit_prev_hash: [0u8; 32],
+            audit_entries: Vec::new(),
+        };
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('|').collect();
+            match parts.first().copied() {
+                Some("USER") if parts.len() == 8 => {
+                    let username = hex_decode_string(parts[1])?;
+                    let role = Role::parse(parts[2]).ok_or(AuthError::PersistenceError)?;
+                    let salt = hex_decode_16(parts[3])?;
+                    let pw_hash = hex_decode_32(parts[4])?;
+                    let iters = parts[5]
+                        .parse::<u32>()
+                        .map_err(|_| AuthError::PersistenceError)?;
+                    let must_change = parts[6] == "1";
+                    let disabled = parts[7] == "1";
+                    engine.users.insert(
+                        username.clone(),
+                        UserRecord {
+                            username,
+                            role,
+                            salt,
+                            pw_hash,
+                            pbkdf2_iters: iters,
+                            must_change_password: must_change,
+                            disabled,
+                        },
+                    );
+                }
+                Some("NODE") if parts.len() == 9 => {
+                    let host_id = hex_decode_string(parts[1])?;
+                    let hostname = hex_decode_string(parts[2])?;
+                    let env_tag = hex_decode_string(parts[3])?;
+                    let ed25519_pub = hex_decode_32(parts[4])?;
+                    let pq_pub_root = hex_decode_32(parts[5])?;
+                    let pq_pub_seed = hex_decode_32(parts[6])?;
+                    let status = if parts[7] == "Active" {
+                        NodeStatus::Active
+                    } else {
+                        NodeStatus::Revoked
+                    };
+                    let enrolled_at = parts[8]
+                        .parse::<u64>()
+                        .map_err(|_| AuthError::PersistenceError)?;
+                    engine.nodes.insert(
+                        host_id.clone(),
+                        EnrolledNode {
+                            host_id,
+                            hostname,
+                            env_tag,
+                            ed25519_pub,
+                            pq_pub_root,
+                            pq_pub_seed,
+                            status,
+                            enrolled_at,
+                        },
+                    );
+                }
+                Some("AUDIT_TIP") if parts.len() == 2 => {
+                    engine.audit_prev_hash = hex_decode_32(parts[1])?;
+                }
+                Some("AUDIT") if parts.len() == 2 => {
+                    engine.audit_entries.push(hex_decode_string(parts[1])?);
+                }
+                _ => {}
+            }
+        }
+        if engine.users.is_empty() {
+            return Err(AuthError::PersistenceError);
+        }
+        Ok(engine)
     }
 
     /// Authenticates a user with brute-force lockout protection (5 failures / 5m -> 15m lockout).
     ///
     /// # Errors
-    /// Returns [`AuthError::LockedOut`] or [`AuthError::InvalidCredentials`].
+    /// Returns [`AuthError::InputTooLong`], [`AuthError::LockedOut`], or [`AuthError::InvalidCredentials`].
     pub fn login(
         &mut self,
         username: &str,
@@ -228,6 +423,25 @@ impl AuthEngine {
         client_ip: &str,
         now_sec: u64,
     ) -> Result<Session, AuthError> {
+        if username.is_empty()
+            || username.len() > MAX_USERNAME_LEN
+            || password.len() > MAX_PASSWORD_LEN
+            || client_ip.len() > 64
+        {
+            return Err(AuthError::InputTooLong);
+        }
+        if self.rate_limits.len() >= MAX_RATE_ENTRIES {
+            self.rate_limits.retain(|_, st| {
+                now_sec < st.locked_until
+                    || st
+                        .failures
+                        .iter()
+                        .any(|&ts| now_sec.saturating_sub(ts) <= 300)
+            });
+            if self.rate_limits.len() >= MAX_RATE_ENTRIES {
+                self.rate_limits.clear();
+            }
+        }
         let rl_key = format!("{client_ip}:{username}");
         let state = self.rate_limits.entry(rl_key.clone()).or_default();
         if now_sec < state.locked_until {
@@ -255,9 +469,16 @@ impl AuthEngine {
         }
 
         self.rate_limits.remove(&rl_key);
+        self.sessions.retain(|_, s| {
+            now_sec.saturating_sub(s.last_seen) <= SESSION_IDLE_SECS
+                && now_sec.saturating_sub(s.created_at) <= SESSION_MAX_TTL_SECS
+        });
+        if self.sessions.len() >= MAX_SESSIONS {
+            return Err(AuthError::QuotaExceeded);
+        }
         let user = &self.users[username];
-        let token = hex_encode(&random_bytes_32());
-        let csrf_token = hex_encode(&random_bytes_16());
+        let token = hex_encode(&try_random_bytes_32()?);
+        let csrf_token = hex_encode(&try_random_bytes_16()?);
         let sess = Session {
             token: token.clone(),
             csrf_token,
@@ -299,11 +520,21 @@ impl AuthEngine {
         Ok(sess.clone())
     }
 
-    /// Changes the authenticated user's password, enforces complexity (`>= 12` chars, different from old),
-    /// clears `must_change_password`, and revokes all other sessions of that user.
+    /// Server-side session revocation on logout.
+    pub fn logout(&mut self, token: &str, now_sec: u64) -> bool {
+        if let Some(sess) = self.sessions.remove(token) {
+            self.record_audit(&sess.username, "LOGOUT", &sess.username, now_sec);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Changes the authenticated user's password, enforces complexity (`8..=128` chars, different from old),
+    /// clears `must_change_password`, revokes all other sessions, and persists state.
     ///
     /// # Errors
-    /// Returns [`AuthError`] on bad CSRF, weak password, or wrong current password.
+    /// Returns [`AuthError`] on bad CSRF, weak/oversized password, or wrong current password.
     pub fn change_password(
         &mut self,
         token: &str,
@@ -312,6 +543,9 @@ impl AuthEngine {
         new_pw: &str,
         now_sec: u64,
     ) -> Result<(), AuthError> {
+        if old_pw.len() > MAX_PASSWORD_LEN || new_pw.len() > MAX_PASSWORD_LEN {
+            return Err(AuthError::InputTooLong);
+        }
         let sess = self.validate_session(token, now_sec, true)?;
         if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
             return Err(AuthError::InvalidCsrf);
@@ -319,12 +553,15 @@ impl AuthEngine {
         if new_pw.len() < 8 || new_pw == old_pw {
             return Err(AuthError::WeakPassword);
         }
-        let user = self.users.get_mut(&sess.username).ok_or(AuthError::Unauthorized)?;
+        let new_salt = try_random_bytes_16()?;
+        let user = self
+            .users
+            .get_mut(&sess.username)
+            .ok_or(AuthError::Unauthorized)?;
         let cur = pbkdf2_hmac_sha256(old_pw.as_bytes(), &user.salt, user.pbkdf2_iters);
         if !constant_time_eq_32(&cur, &user.pw_hash) {
             return Err(AuthError::InvalidCredentials);
         }
-        let new_salt = random_bytes_16();
         user.salt = new_salt;
         user.pw_hash = pbkdf2_hmac_sha256(new_pw.as_bytes(), &new_salt, self.pbkdf2_iters);
         user.pbkdf2_iters = self.pbkdf2_iters;
@@ -332,18 +569,25 @@ impl AuthEngine {
 
         // Revoke all other sessions for this user and clear must_change_password on current session
         let uname = sess.username.clone();
-        self.sessions.retain(|t, s| s.username != uname || t == token);
+        self.sessions
+            .retain(|t, s| s.username != uname || t == token);
         if let Some(cur_s) = self.sessions.get_mut(token) {
             cur_s.must_change_password = false;
         }
         self.record_audit(&uname, "PASSWORD_CHANGED", &uname, now_sec);
+        self.save_state()?;
+        if uname == "admin" {
+            if let Some(ref dir) = self.state_dir {
+                let _ = std::fs::remove_file(dir.join("bootstrap.secret"));
+            }
+        }
         Ok(())
     }
 
     /// Creates a new user (Admin only). New users must change password on first login.
     ///
     /// # Errors
-    /// Returns [`AuthError::Forbidden`], [`AuthError::UserExists`], or [`AuthError::WeakPassword`].
+    /// Returns [`AuthError::Forbidden`], [`AuthError::UserExists`], [`AuthError::InputTooLong`], or [`AuthError::WeakPassword`].
     pub fn create_user(
         &mut self,
         admin_token: &str,
@@ -353,6 +597,12 @@ impl AuthEngine {
         role: Role,
         now_sec: u64,
     ) -> Result<(), AuthError> {
+        if username.is_empty()
+            || username.len() > MAX_USERNAME_LEN
+            || temp_password.len() > MAX_PASSWORD_LEN
+        {
+            return Err(AuthError::InputTooLong);
+        }
         let sess = self.validate_session(admin_token, now_sec, false)?;
         if !sess.role.can_manage_nodes_and_users() {
             return Err(AuthError::Forbidden);
@@ -360,13 +610,16 @@ impl AuthEngine {
         if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
             return Err(AuthError::InvalidCsrf);
         }
+        if self.users.len() >= MAX_USERS {
+            return Err(AuthError::QuotaExceeded);
+        }
         if self.users.contains_key(username) {
             return Err(AuthError::UserExists);
         }
         if temp_password.len() < 8 {
             return Err(AuthError::WeakPassword);
         }
-        let salt = random_bytes_16();
+        let salt = try_random_bytes_16()?;
         let pw_hash = pbkdf2_hmac_sha256(temp_password.as_bytes(), &salt, self.pbkdf2_iters);
         self.users.insert(
             username.to_string(),
@@ -381,6 +634,7 @@ impl AuthEngine {
             },
         );
         self.record_audit(&sess.username, "USER_CREATED", username, now_sec);
+        self.save_state()?;
         Ok(())
     }
 
@@ -402,28 +656,29 @@ impl AuthEngine {
         if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
             return Err(AuthError::InvalidCsrf);
         }
-        if let Some(u) = self.users.get(target_user)
-            && u.role == Role::Admin
-        {
-            let active_admins = self
-                .users
-                .values()
-                .filter(|x| x.role == Role::Admin && !x.disabled)
-                .count();
-            if active_admins <= 1 {
-                return Err(AuthError::CannotRemoveLastAdmin);
+        if let Some(u) = self.users.get(target_user) {
+            if u.role == Role::Admin {
+                let active_admins = self
+                    .users
+                    .values()
+                    .filter(|x| x.role == Role::Admin && !x.disabled)
+                    .count();
+                if active_admins <= 1 {
+                    return Err(AuthError::CannotRemoveLastAdmin);
+                }
             }
         }
         self.users.remove(target_user);
         self.sessions.retain(|_, s| s.username != target_user);
         self.record_audit(&sess.username, "USER_DELETED", target_user, now_sec);
+        self.save_state()?;
         Ok(())
     }
 
     /// Creates a one-time node enrollment invite token (Admin only).
     ///
     /// # Errors
-    /// Returns [`AuthError::Forbidden`] or [`AuthError::InvalidCsrf`].
+    /// Returns [`AuthError::Forbidden`], [`AuthError::InvalidCsrf`], or [`AuthError::QuotaExceeded`].
     pub fn create_node_invite(
         &mut self,
         admin_token: &str,
@@ -432,6 +687,9 @@ impl AuthEngine {
         ttl_secs: u64,
         now_sec: u64,
     ) -> Result<String, AuthError> {
+        if env_tag.len() > 64 {
+            return Err(AuthError::InputTooLong);
+        }
         let sess = self.validate_session(admin_token, now_sec, false)?;
         if !sess.role.can_manage_nodes_and_users() {
             return Err(AuthError::Forbidden);
@@ -439,7 +697,11 @@ impl AuthEngine {
         if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
             return Err(AuthError::InvalidCsrf);
         }
-        let invite = hex_encode(&random_bytes_32());
+        self.invites.retain(|_, r| now_sec <= r.expires_at);
+        if self.invites.len() >= MAX_INVITES {
+            return Err(AuthError::QuotaExceeded);
+        }
+        let invite = hex_encode(&try_random_bytes_32()?);
         self.invites.insert(
             invite.clone(),
             InviteRecord {
@@ -452,17 +714,27 @@ impl AuthEngine {
     }
 
     /// Enrolls a monitored machine using a one-time invite token, burning the token immediately
-    /// and pinning both its `Ed25519` public key and `PQ-WOTS+` public root.
+    /// and pinning its `Ed25519` public key (and experimental `PQ-WOTS+` root).
     ///
     /// # Errors
     /// Returns [`AuthError::InvalidInviteToken`] if missing, already used, or expired.
-    pub fn enroll_node(&mut self, req: EnrollRequest<'_>, now_sec: u64) -> Result<EnrolledNode, AuthError> {
+    pub fn enroll_node(
+        &mut self,
+        req: EnrollRequest<'_>,
+        now_sec: u64,
+    ) -> Result<EnrolledNode, AuthError> {
+        if req.host_id.is_empty() || req.host_id.len() > 64 || req.hostname.len() > 128 {
+            return Err(AuthError::InputTooLong);
+        }
         let rec = self
             .invites
             .remove(req.invite_token)
             .ok_or(AuthError::InvalidInviteToken)?;
         if now_sec > rec.expires_at {
             return Err(AuthError::InvalidInviteToken);
+        }
+        if !self.nodes.contains_key(req.host_id) && self.nodes.len() >= MAX_NODES {
+            return Err(AuthError::QuotaExceeded);
         }
         let node = EnrolledNode {
             host_id: req.host_id.to_string(),
@@ -476,6 +748,7 @@ impl AuthEngine {
         };
         self.nodes.insert(req.host_id.to_string(), node.clone());
         self.record_audit("ENROLL", "NODE_ENROLLED", req.host_id, now_sec);
+        self.save_state()?;
         Ok(node)
     }
 
@@ -500,6 +773,7 @@ impl AuthEngine {
         let node = self.nodes.get_mut(host_id).ok_or(AuthError::NodeUnknown)?;
         node.status = NodeStatus::Revoked;
         self.record_audit(&sess.username, "NODE_REVOKED", host_id, now_sec);
+        self.save_state()?;
         Ok(())
     }
 
@@ -524,6 +798,7 @@ impl AuthEngine {
         let node = self.nodes.get_mut(host_id).ok_or(AuthError::NodeUnknown)?;
         node.status = NodeStatus::Active;
         self.record_audit(&sess.username, "NODE_REACTIVATED", host_id, now_sec);
+        self.save_state()?;
         Ok(())
     }
 
@@ -549,7 +824,11 @@ impl AuthEngine {
             return Err(AuthError::TimestampSkew);
         }
         // Prune expired nonces and reject replays
-        self.seen_nonces.retain(|_, &mut ts| now_sec.saturating_sub(ts) <= NONCE_WINDOW_SECS);
+        self.seen_nonces
+            .retain(|_, &mut ts| now_sec.saturating_sub(ts) <= NONCE_WINDOW_SECS);
+        if self.seen_nonces.len() >= MAX_NONCES {
+            return Err(AuthError::QuotaExceeded);
+        }
         let nonce_key = format!("{host_id}:{nonce_hex}");
         if self.seen_nonces.contains_key(&nonce_key) {
             return Err(AuthError::ReplayDetected);
@@ -591,7 +870,10 @@ impl AuthEngine {
     fn record_audit(&mut self, actor: &str, action: &str, target: &str, now_sec: u64) {
         let body = format!(
             "{{\"ts\":{},\"actor\":\"{}\",\"action\":\"{}\",\"target\":\"{}\"}}",
-            now_sec, actor, action, target
+            now_sec,
+            escape_json_str(actor),
+            escape_json_str(action),
+            escape_json_str(target)
         );
         let mut chain_in = Vec::with_capacity(32 + body.len());
         chain_in.extend_from_slice(&self.audit_prev_hash);
@@ -652,13 +934,21 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 /// Pure-Rust RFC 8018 `PBKDF2-HMAC-SHA256` deriving a 32-byte key.
 #[must_use]
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    // Pre-hash keys > 64 bytes once instead of re-hashing on every iteration
+    let hashed_key;
+    let key: &[u8] = if password.len() > 64 {
+        hashed_key = sha256(password);
+        &hashed_key
+    } else {
+        password
+    };
     let mut salt_blk = Vec::with_capacity(salt.len() + 4);
     salt_blk.extend_from_slice(salt);
     salt_blk.extend_from_slice(&1u32.to_be_bytes());
-    let mut u = hmac_sha256(password, &salt_blk);
+    let mut u = hmac_sha256(key, &salt_blk);
     let mut out = u;
     for _ in 1..iterations.max(1) {
-        u = hmac_sha256(password, &u);
+        u = hmac_sha256(key, &u);
         for i in 0..32 {
             out[i] ^= u[i];
         }
@@ -666,30 +956,129 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     out
 }
 
-fn random_bytes_16() -> [u8; 16] {
+/// Escapes a string safely for JSON and HTML/JS contexts (escapes control chars, `"`, `\`, `<`, `>`, `&`).
+#[must_use]
+pub fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Reads 16 cryptographically secure random bytes from `/dev/urandom`; fails closed on error.
+///
+/// # Errors
+/// Returns [`AuthError::RngUnavailable`] if `/dev/urandom` cannot be opened or read completely.
+pub fn try_random_bytes_16() -> Result<[u8; 16], AuthError> {
     let mut buf = [0u8; 16];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|_| AuthError::RngUnavailable)?;
+    f.read_exact(&mut buf)
+        .map_err(|_| AuthError::RngUnavailable)?;
+    Ok(buf)
 }
 
-fn random_bytes_32() -> [u8; 32] {
+/// Reads 32 cryptographically secure random bytes from `/dev/urandom`; fails closed on error.
+///
+/// # Errors
+/// Returns [`AuthError::RngUnavailable`] if `/dev/urandom` cannot be opened or read completely.
+pub fn try_random_bytes_32() -> Result<[u8; 32], AuthError> {
     let mut buf = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    }
-    buf
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|_| AuthError::RngUnavailable)?;
+    f.read_exact(&mut buf)
+        .map_err(|_| AuthError::RngUnavailable)?;
+    Ok(buf)
 }
 
-fn random_password_20() -> String {
+fn random_password_20() -> Result<String, AuthError> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#%^&*";
-    let raw = random_bytes_32();
+    let raw = try_random_bytes_32()?;
     let mut s = String::with_capacity(20);
     for &b in raw.iter().take(20) {
         s.push(ALPHABET[(b as usize) % ALPHABET.len()] as char);
     }
-    s
+    Ok(s)
+}
+
+fn create_private_dir(dir: &Path) -> Result<(), AuthError> {
+    std::fs::create_dir_all(dir).map_err(|_| AuthError::PersistenceError)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|_| AuthError::PersistenceError)?;
+    f.write_all(data).map_err(|_| AuthError::PersistenceError)?;
+    f.sync_all().map_err(|_| AuthError::PersistenceError)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn hex_decode_vec(hex: &str) -> Result<Vec<u8>, AuthError> {
+    if hex.len() % 2 != 0 {
+        return Err(AuthError::PersistenceError);
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let s = std::str::from_utf8(&b[i..i + 2]).map_err(|_| AuthError::PersistenceError)?;
+        out.push(u8::from_str_radix(s, 16).map_err(|_| AuthError::PersistenceError)?);
+    }
+    Ok(out)
+}
+
+fn hex_decode_string(hex: &str) -> Result<String, AuthError> {
+    let bytes = hex_decode_vec(hex)?;
+    String::from_utf8(bytes).map_err(|_| AuthError::PersistenceError)
+}
+
+fn hex_decode_16(hex: &str) -> Result<[u8; 16], AuthError> {
+    let v = hex_decode_vec(hex)?;
+    if v.len() != 16 {
+        return Err(AuthError::PersistenceError);
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&v);
+    Ok(out)
+}
+
+fn hex_decode_32(hex: &str) -> Result<[u8; 32], AuthError> {
+    let v = hex_decode_vec(hex)?;
+    if v.len() != 32 {
+        return Err(AuthError::PersistenceError);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&v);
+    Ok(out)
 }
 
 fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
@@ -720,7 +1109,7 @@ fn _origin_set(origins: &[&str]) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pq_wots::{hybrid_sign, hybrid_verify, WotsKeypair};
+    use crate::pq_wots::{WotsKeypair, hybrid_sign, hybrid_verify};
 
     #[test]
     fn test_pbkdf2_hmac_sha256_kat_and_pq_wots_hybrid() {
@@ -743,17 +1132,35 @@ mod tests {
         let wots = WotsKeypair::from_seed([0x44u8; 32], [0x55u8; 32]);
         let msg = b"SHIELD-Prime-NIST-PQC-Hybrid-Envelope";
         let sig = hybrid_sign(&ed_seed, &wots, msg);
-        assert!(hybrid_verify(&ed_pk, &wots.pub_root, &wots.pub_seed, msg, &sig));
+        assert!(hybrid_verify(
+            &ed_pk,
+            &wots.pub_root,
+            &wots.pub_seed,
+            msg,
+            &sig
+        ));
 
         // Tamper 1 bit in PQ-WOTS+ chain -> must fail
         let mut bad_pq = sig.clone();
         bad_pq.wots_sig.chains[0][0] ^= 0x01;
-        assert!(!hybrid_verify(&ed_pk, &wots.pub_root, &wots.pub_seed, msg, &bad_pq));
+        assert!(!hybrid_verify(
+            &ed_pk,
+            &wots.pub_root,
+            &wots.pub_seed,
+            msg,
+            &bad_pq
+        ));
 
         // Tamper 1 bit in Ed25519 sig -> must fail
         let mut bad_ed = sig;
         bad_ed.ed25519_sig[0] ^= 0x01;
-        assert!(!hybrid_verify(&ed_pk, &wots.pub_root, &wots.pub_seed, msg, &bad_ed));
+        assert!(!hybrid_verify(
+            &ed_pk,
+            &wots.pub_root,
+            &wots.pub_seed,
+            msg,
+            &bad_ed
+        ));
     }
 
     #[test]
@@ -764,43 +1171,79 @@ mod tests {
         // Brute-force lockout after 5 bad logins
         for i in 0..5 {
             assert_eq!(
-                auth.login("admin", "wrong", "10.0.0.9", 1001 + i).unwrap_err(),
+                auth.login("admin", "wrong", "10.0.0.9", 1001 + i)
+                    .unwrap_err(),
                 AuthError::InvalidCredentials
             );
         }
-        assert_eq!(auth.login("admin", &boot_pw, "10.0.0.9", 1010).unwrap_err(), AuthError::LockedOut);
+        assert_eq!(
+            auth.login("admin", &boot_pw, "10.0.0.9", 1010).unwrap_err(),
+            AuthError::LockedOut
+        );
 
         // Login from clean IP succeeds, but API is blocked until password is changed
         let sess = auth.login("admin", &boot_pw, "127.0.0.1", 1020).unwrap();
         assert!(sess.must_change_password);
-        assert_eq!(auth.validate_session(&sess.token, 1021, false).unwrap_err(), AuthError::PasswordChangeRequired);
+        assert_eq!(
+            auth.validate_session(&sess.token, 1021, false).unwrap_err(),
+            AuthError::PasswordChangeRequired
+        );
 
         // Weak password rejected
         assert_eq!(
-            auth.change_password(&sess.token, &sess.csrf_token, &boot_pw, "short", 1022).unwrap_err(),
+            auth.change_password(&sess.token, &sess.csrf_token, &boot_pw, "short", 1022)
+                .unwrap_err(),
             AuthError::WeakPassword
         );
         // Valid password change unlocks session
-        auth.change_password(&sess.token, &sess.csrf_token, &boot_pw, "Str0ng!BankPass#2026", 1023).unwrap();
+        auth.change_password(
+            &sess.token,
+            &sess.csrf_token,
+            &boot_pw,
+            "Str0ng!BankPass#2026",
+            1023,
+        )
+        .unwrap();
         let active = auth.validate_session(&sess.token, 1024, false).unwrap();
         assert!(!active.must_change_password);
 
         // Create Viewer user; Viewer cannot create invites or delete admin
-        auth.create_user(&sess.token, &sess.csrf_token, "viewer1", "ViewerTempPass#1", Role::Viewer, 1025).unwrap();
-        let vsess = auth.login("viewer1", "ViewerTempPass#1", "127.0.0.1", 1026).unwrap();
-        auth.change_password(&vsess.token, &vsess.csrf_token, "ViewerTempPass#1", "ViewerNewPass#2026", 1027).unwrap();
+        auth.create_user(
+            &sess.token,
+            &sess.csrf_token,
+            "viewer1",
+            "ViewerTempPass#1",
+            Role::Viewer,
+            1025,
+        )
+        .unwrap();
+        let vsess = auth
+            .login("viewer1", "ViewerTempPass#1", "127.0.0.1", 1026)
+            .unwrap();
+        auth.change_password(
+            &vsess.token,
+            &vsess.csrf_token,
+            "ViewerTempPass#1",
+            "ViewerNewPass#2026",
+            1027,
+        )
+        .unwrap();
         assert_eq!(
-            auth.create_node_invite(&vsess.token, &vsess.csrf_token, "prod", 600, 1028).unwrap_err(),
+            auth.create_node_invite(&vsess.token, &vsess.csrf_token, "prod", 600, 1028)
+                .unwrap_err(),
             AuthError::Forbidden
         );
         // Cannot delete last admin
         assert_eq!(
-            auth.delete_user(&sess.token, &sess.csrf_token, "admin", 1029).unwrap_err(),
+            auth.delete_user(&sess.token, &sess.csrf_token, "admin", 1029)
+                .unwrap_err(),
             AuthError::CannotRemoveLastAdmin
         );
 
         // Node enrollment with one-time invite token + Ed25519 + PQ-WOTS+ pinning
-        let invite = auth.create_node_invite(&sess.token, &sess.csrf_token, "swift-gw", 600, 1030).unwrap();
+        let invite = auth
+            .create_node_invite(&sess.token, &sess.csrf_token, "swift-gw", 600, 1030)
+            .unwrap();
         let node_seed = [0x99u8; 32];
         let node_pk = ed25519::public_key_from_seed(&node_seed);
         let node_wots = WotsKeypair::from_seed([0x88u8; 32], [0x77u8; 32]);
@@ -837,24 +1280,111 @@ mod tests {
         let body = b"{\"kind\":\"metrics\"}";
         let msg = build_ingest_signing_message(1040, "aabbcc", body);
         let sig = ed25519::sign(&node_seed, &msg);
-        auth.verify_node_ingest("node-01", 1040, "aabbcc", &sig, body, 1041).unwrap();
+        auth.verify_node_ingest("node-01", 1040, "aabbcc", &sig, body, 1041)
+            .unwrap();
         assert_eq!(
-            auth.verify_node_ingest("node-01", 1040, "aabbcc", &sig, body, 1042).unwrap_err(),
+            auth.verify_node_ingest("node-01", 1040, "aabbcc", &sig, body, 1042)
+                .unwrap_err(),
             AuthError::ReplayDetected
         );
         assert_eq!(
-            auth.verify_node_ingest("node-01", 900, "ddeeff", &sig, body, 1042).unwrap_err(),
+            auth.verify_node_ingest("node-01", 900, "ddeeff", &sig, body, 1042)
+                .unwrap_err(),
             AuthError::TimestampSkew
         );
 
         // Revoke node -> immediate NodeRevoked rejection
-        auth.revoke_node(&sess.token, &sess.csrf_token, "node-01", 1050).unwrap();
+        auth.revoke_node(&sess.token, &sess.csrf_token, "node-01", 1050)
+            .unwrap();
         let msg2 = build_ingest_signing_message(1051, "112233", body);
         let sig2 = ed25519::sign(&node_seed, &msg2);
         assert_eq!(
-            auth.verify_node_ingest("node-01", 1051, "112233", &sig2, body, 1051).unwrap_err(),
+            auth.verify_node_ingest("node-01", 1051, "112233", &sig2, body, 1051)
+                .unwrap_err(),
             AuthError::NodeRevoked
         );
         assert!(auth.audit_entries().len() >= 8);
+    }
+
+    #[test]
+    fn test_durable_persistence_logout_bounds_and_json_escape() {
+        let dir = std::env::temp_dir().join(format!("shield_auth_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // First boot: creates random bootstrap secret and state file
+        let (mut a1, boot_pw) = AuthEngine::load_or_bootstrap(&dir, 50, 2000).unwrap();
+        let boot_pw = boot_pw.expect("first boot must emit one-time password");
+        assert!(dir.join("bootstrap.secret").exists());
+        assert!(dir.join("auth_state.v1").exists());
+
+        // Huge password rejected before PBKDF2
+        let huge = "A".repeat(MAX_PASSWORD_LEN + 10);
+        assert_eq!(
+            a1.login("admin", &huge, "127.0.0.1", 2001).unwrap_err(),
+            AuthError::InputTooLong
+        );
+
+        // Login, rotate password -> bootstrap.secret deleted
+        let s1 = a1.login("admin", &boot_pw, "127.0.0.1", 2002).unwrap();
+        a1.change_password(
+            &s1.token,
+            &s1.csrf_token,
+            &boot_pw,
+            "RotatedStrong#2026",
+            2003,
+        )
+        .unwrap();
+        assert!(!dir.join("bootstrap.secret").exists());
+
+        // Enroll and revoke a node
+        let inv = a1
+            .create_node_invite(&s1.token, &s1.csrf_token, "prod", 600, 2004)
+            .unwrap();
+        let pk = ed25519::public_key_from_seed(&[0x42u8; 32]);
+        a1.enroll_node(
+            EnrollRequest {
+                invite_token: &inv,
+                host_id: "h-persist",
+                hostname: "srv-1",
+                ed25519_pub: pk,
+                pq_pub_root: [1u8; 32],
+                pq_pub_seed: [2u8; 32],
+            },
+            2005,
+        )
+        .unwrap();
+        a1.revoke_node(&s1.token, &s1.csrf_token, "h-persist", 2006)
+            .unwrap();
+
+        // Server-side logout revokes token immediately
+        assert!(a1.logout(&s1.token, 2007));
+        assert_eq!(
+            a1.validate_session(&s1.token, 2008, false).unwrap_err(),
+            AuthError::Unauthorized
+        );
+
+        // Restart: reloads persisted state, NO new bootstrap, old password fails, new works, node stays Revoked
+        let (mut a2, boot2) = AuthEngine::load_or_bootstrap(&dir, 50, 3000).unwrap();
+        assert!(boot2.is_none());
+        assert_eq!(
+            a2.login("admin", &boot_pw, "127.0.0.1", 3001).unwrap_err(),
+            AuthError::InvalidCredentials
+        );
+        let s2 = a2
+            .login("admin", "RotatedStrong#2026", "127.0.0.1", 3002)
+            .unwrap();
+        assert!(!s2.must_change_password);
+        let nodes = a2.list_nodes();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].status, NodeStatus::Revoked);
+
+        // XSS / JSON escaping check
+        let esc = escape_json_str("</script><img onerror=\"alert(1)\">\n\x07");
+        assert!(!esc.contains('<'));
+        assert!(!esc.contains('>'));
+        assert!(esc.contains("\\u003c"));
+        assert!(esc.contains("\\u0007"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

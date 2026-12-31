@@ -129,7 +129,9 @@ pub fn parse_audit_syscall_line(line: &str) -> Option<SensorEvent> {
     let ppid = parse_audit_u32(line, "ppid=").unwrap_or(0);
     let uid = parse_audit_u32(line, "uid=").unwrap_or(0);
     let euid = parse_audit_u32(line, "euid=").unwrap_or(uid);
-    let comm = parse_audit_quoted(line, "comm=").unwrap_or("unknown").to_string();
+    let comm = parse_audit_quoted(line, "comm=")
+        .unwrap_or("unknown")
+        .to_string();
     let exe_path = parse_audit_quoted(line, "exe=").unwrap_or("").to_string();
     let timestamp_ns = parse_audit_ts_ns(line).unwrap_or(0);
 
@@ -211,7 +213,10 @@ pub fn decode_af_packet_frame(frame: &[u8], timestamp_ns: u64) -> Option<SensorE
     let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
     let ip_off = if ethertype == 0x0800 {
         14
-    } else if ethertype == 0x8100 && frame.len() >= 18 && u16::from_be_bytes([frame[16], frame[17]]) == 0x0800 {
+    } else if ethertype == 0x8100
+        && frame.len() >= 18
+        && u16::from_be_bytes([frame[16], frame[17]]) == 0x0800
+    {
         18
     } else {
         return None;
@@ -233,7 +238,11 @@ pub fn decode_af_packet_frame(frame: &[u8], timestamp_ns: u64) -> Option<SensorE
     src_ip.copy_from_slice(&ip[12..16]);
     dst_ip.copy_from_slice(&ip[16..20]);
     let l4 = &ip[ihl..];
-    let tcp_flags = if proto == 6 && l4.len() >= 14 { l4[13] } else { 0 };
+    let tcp_flags = if proto == 6 && l4.len() >= 14 {
+        l4[13]
+    } else {
+        0
+    };
 
     Some(SensorEvent::NetworkPacket {
         src_ip,
@@ -259,7 +268,9 @@ fn parse_audit_quoted<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     for tok in line.split_whitespace() {
         if let Some(rest) = tok.strip_prefix(key) {
             return if let Some(after_q) = rest.strip_prefix('"') {
-                after_q.strip_suffix('"').or_else(|| after_q.find('"').map(|e| &after_q[..e]))
+                after_q
+                    .strip_suffix('"')
+                    .or_else(|| after_q.find('"').map(|e| &after_q[..e]))
             } else {
                 Some(rest)
             };
@@ -285,7 +296,15 @@ mod tests {
         let mut ring = BoundedTelemetryRing::with_capacity(2);
         let audit = r#"type=SYSCALL msg=audit(1700000001.250:42): arch=c000003e syscall=59 ppid=100 pid=200 uid=33 euid=0 comm="bash" exe="/bin/bash""#;
         let ev1 = parse_audit_syscall_line(audit).unwrap();
-        if let SensorEvent::ProcessExec { pid, ppid, uid, euid, comm, .. } = &ev1 {
+        if let SensorEvent::ProcessExec {
+            pid,
+            ppid,
+            uid,
+            euid,
+            comm,
+            ..
+        } = &ev1
+        {
             assert_eq!((*pid, *ppid, *uid, *euid), (200, 100, 33, 0));
             assert_eq!(comm, "bash");
         } else {
@@ -296,7 +315,13 @@ mod tests {
         ring.push(ev1); // triggers overflow!
         assert!(ring.health.telemetry_gap);
         assert_eq!(ring.health.events_dropped, 1);
-        assert!(matches!(ring.pop(), Some(SensorEvent::TelemetryGap { dropped_count: 1, .. })));
+        assert!(matches!(
+            ring.pop(),
+            Some(SensorEvent::TelemetryGap {
+                dropped_count: 1,
+                ..
+            })
+        ));
 
         // /proc/<pid>/stat with spaces in comm
         let (p, c, pp) = parse_proc_stat("512 (my worker) S 10 512").unwrap();
@@ -311,7 +336,14 @@ mod tests {
         frame[30..34].copy_from_slice(&[10, 0, 0, 2]);
         frame[47] = 0x02; // SYN
         let pkt = decode_af_packet_frame(&frame, 999).unwrap();
-        assert!(matches!(pkt, SensorEvent::NetworkPacket { proto: 6, tcp_flags: 0x02, .. }));
+        assert!(matches!(
+            pkt,
+            SensorEvent::NetworkPacket {
+                proto: 6,
+                tcp_flags: 0x02,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -340,7 +372,10 @@ mod tests {
         assert!(ring.health.clock_skew_detected);
 
         // Non-exec syscall ignored
-        assert!(parse_audit_syscall_line(r#"type=SYSCALL msg=audit(1.0:1): syscall=1 pid=5 comm="cat""#).is_none());
+        assert!(parse_audit_syscall_line(
+            r#"type=SYSCALL msg=audit(1.0:1): syscall=1 pid=5 comm="cat""#
+        )
+        .is_none());
         // Short/non-IPv4 AF_PACKET rejected
         assert!(decode_af_packet_frame(&[0u8; 10], 1).is_none());
         assert!(parse_proc_stat("malformed line").is_none());

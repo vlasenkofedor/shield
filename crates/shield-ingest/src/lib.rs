@@ -156,7 +156,10 @@ pub fn parse_pcap(buf: &[u8]) -> Result<Vec<ParsedFlow>, IngestError> {
             let ethertype = u16::from_be_bytes([pkt[12], pkt[13]]);
             if ethertype == 0x0800 {
                 14
-            } else if ethertype == 0x8100 && pkt.len() >= 18 && u16::from_be_bytes([pkt[16], pkt[17]]) == 0x0800 {
+            } else if ethertype == 0x8100
+                && pkt.len() >= 18
+                && u16::from_be_bytes([pkt[16], pkt[17]]) == 0x0800
+            {
                 18
             } else {
                 continue;
@@ -197,7 +200,9 @@ pub fn parse_pcap(buf: &[u8]) -> Result<Vec<ParsedFlow>, IngestError> {
         };
 
         flows.push(ParsedFlow {
-            timestamp_ns: ts_sec.saturating_mul(1_000_000_000).saturating_add(ts_sub.saturating_mul(ts_scale_ns)),
+            timestamp_ns: ts_sec
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts_sub.saturating_mul(ts_scale_ns)),
             subject_id: hash_bytes(src_ip),
             dst_endpoint_hash: hash_bytes(dst_ip),
             proto,
@@ -289,11 +294,21 @@ pub fn parse_zeek_tsv(input: &str) -> Result<Vec<ParsedFlow>, IngestError> {
             Some("icmp") => 1,
             _ => 0,
         };
-        let duration_sec = get("duration").and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
-        let in_bytes = get("orig_bytes").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let out_bytes = get("resp_bytes").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let in_pkts = get("orig_pkts").and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
-        let out_pkts = get("resp_pkts").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let duration_sec = get("duration")
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let in_bytes = get("orig_bytes")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let out_bytes = get("resp_bytes")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let in_pkts = get("orig_pkts")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1);
+        let out_pkts = get("resp_pkts")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         let dns_query = get("query").map(str::to_owned);
         let tcp_flags = match get("conn_state") {
             Some("S0") => 0x02,
@@ -382,7 +397,9 @@ fn extract_json_f64(json: &str, key: &str) -> Option<f64> {
     let val = find_json_value_start(json, key)?;
     let num: String = val
         .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || *c == 'e' || *c == 'E' || *c == '+')
+        .take_while(|c| {
+            c.is_ascii_digit() || *c == '.' || *c == '-' || *c == 'e' || *c == 'E' || *c == '+'
+        })
         .collect();
     num.parse::<f64>().ok()
 }
@@ -449,7 +466,10 @@ mod tests {
         assert_eq!(flows[0].proto, 6);
         assert_eq!(flows[0].tcp_flags, 0x03);
         assert_eq!(flows[1].proto, 17);
-        assert_eq!(flows[1].dns_query.as_deref(), Some("ab12cd34ef56gh78ij90.com"));
+        assert_eq!(
+            flows[1].dns_query.as_deref(),
+            Some("ab12cd34ef56gh78ij90.com")
+        );
         let vec = flows[0].to_user_v1_vector();
         assert_eq!(vec[24], 0.0); // dur observed
         assert_eq!(vec[24 + 13], 2.0 / 3.0); // ttl unobservable
@@ -458,7 +478,10 @@ mod tests {
         let zflows = parse_zeek_tsv(zeek).unwrap();
         assert_eq!(zflows.len(), 1);
         assert_eq!(zflows[0].proto, 17);
-        assert_eq!(zflows[0].dns_query.as_deref(), Some("tunnel1234567890abcdef.example"));
+        assert_eq!(
+            zflows[0].dns_query.as_deref(),
+            Some("tunnel1234567890abcdef.example")
+        );
 
         let jsonl = "{\"ts_ns\":5000,\"src\":\"10.0.0.1\",\"dst\":\"10.0.0.2\",\"proto\":6,\"tcp_flags\":2,\"in_bytes\":60,\"out_bytes\":0,\"in_pkts\":6,\"out_pkts\":0,\"dur\":0.05}\n";
         let jflows = parse_jsonl(jsonl);

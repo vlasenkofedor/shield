@@ -40,7 +40,12 @@ impl NodeIdentity {
             hostname,
             os_arch: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
             env_tag: env_tag.to_string(),
-            mode_label: if strict { "StrictOffline" } else { "ObserveOnly" }.to_string(),
+            mode_label: if strict {
+                "StrictOffline"
+            } else {
+                "ObserveOnly"
+            }
+            .to_string(),
         }
     }
 }
@@ -117,14 +122,25 @@ impl MetricsSnapshot {
             let mut avail_kb = 0.0f64;
             for line in mi.lines() {
                 if let Some(r) = line.strip_prefix("MemTotal:") {
-                    total_kb = r.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    total_kb = r
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
                 } else if let Some(r) = line.strip_prefix("MemAvailable:") {
-                    avail_kb = r.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    avail_kb = r
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0.0);
                 }
             }
             self.ram_total_gb = total_kb / (1024.0 * 1024.0);
             self.ram_used_gb = (total_kb - avail_kb).max(0.0) / (1024.0 * 1024.0);
-        } else if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
+        } else if let Ok(out) = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+        {
             if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
                 self.ram_total_gb = bytes / (1024.0 * 1024.0 * 1024.0);
             }
@@ -164,14 +180,21 @@ impl MetricsSnapshot {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
                         return kb / 1024.0;
                     }
                 }
             }
         }
         let pid = std::process::id().to_string();
-        if let Ok(out) = std::process::Command::new("ps").args(["-o", "rss=", "-p", &pid]).output() {
+        if let Ok(out) = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+        {
             if let Ok(kb) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
                 return kb / 1024.0;
             }
@@ -379,12 +402,33 @@ pub struct EvidenceBundle {
     pub summary: String,
 }
 
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+/// Escapes a string safely for JSON and HTML/JS contexts (escapes control chars, `"`, `\`, `<`, `>`, `&`).
+#[must_use]
+pub fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn escape_cef(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('|', "\\|").replace('=', "\\=")
+    s.replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('=', "\\=")
 }
 
 impl EvidenceBundle {
@@ -557,12 +601,26 @@ impl PolicyEngine {
         let action = if !quality_ok {
             PolicyAction::AlertOnly
         } else if self.mode == EnforcementMode::StrictOffline {
-            let is_net = bundle.mitre_tags.iter().any(|t| t.starts_with("SURICATA:") || t.starts_with("T1071"));
-            let is_bin = bundle.mitre_tags.iter().any(|t| t.starts_with("BS-CAP-")) || bundle.artifact_offset.is_some();
+            let is_net = bundle
+                .mitre_tags
+                .iter()
+                .any(|t| t.starts_with("SURICATA:") || t.starts_with("T1071"));
+            let is_bin = bundle.mitre_tags.iter().any(|t| t.starts_with("BS-CAP-"))
+                || bundle.artifact_offset.is_some();
             if matches!(bundle.severity, Severity::Critical) && bundle.confidence >= 0.90 {
-                if is_net { PolicyAction::DropFlow } else { PolicyAction::KillProcess }
-            } else if matches!(bundle.severity, Severity::High | Severity::Critical) && bundle.confidence >= 0.85 {
-                if is_bin { PolicyAction::IsolateArtifact } else { PolicyAction::QuarantineRequested }
+                if is_net {
+                    PolicyAction::DropFlow
+                } else {
+                    PolicyAction::KillProcess
+                }
+            } else if matches!(bundle.severity, Severity::High | Severity::Critical)
+                && bundle.confidence >= 0.85
+            {
+                if is_bin {
+                    PolicyAction::IsolateArtifact
+                } else {
+                    PolicyAction::QuarantineRequested
+                }
             } else {
                 PolicyAction::AlertOnly
             }
@@ -644,7 +702,7 @@ pub fn render_offline_dashboard_html_with_fleet(
     } else {
         for (rule, cnt) in noisy_items.iter().take(5) {
             noisy_html.push_str(&format!(
-                "<div class=\"diag-row\"><span><code>{r}</code></span><span class=\"mono\">{cnt} hits &middot; <a href=\"#\" onclick=\"copyAllow('{r}');return false\" style=\"color:#38bdf8\">+allowlist</a></span></div>",
+                "<div class=\"diag-row\"><span><code>{r}</code></span><span class=\"mono\">{cnt} hits &middot; <a href=\"#\" class=\"allow-copy\" data-rule=\"{r}\" style=\"color:#38bdf8\">+allowlist</a></span></div>",
                 r = escape_html(rule),
                 cnt = cnt,
             ));
@@ -660,7 +718,11 @@ pub fn render_offline_dashboard_html_with_fleet(
             Severity::Medium => "med",
             Severity::Low | Severity::Info => "info",
         };
-        let act_cls = if *act == PolicyAction::AlertOnly { "act-alert" } else { "act-enf" };
+        let act_cls = if *act == PolicyAction::AlertOnly {
+            "act-alert"
+        } else {
+            "act-enf"
+        };
         let tags_html = if b.mitre_tags.is_empty() {
             "<span class=\"chip muted\">CLEAN</span>".to_string()
         } else {
@@ -789,28 +851,28 @@ pub fn render_offline_dashboard_html_with_fleet(
             "@media(max-width:1180px){{.mid{{grid-template-columns:1fr}}.sysbar{{grid-template-columns:repeat(2,1fr)}}.kpis{{grid-template-columns:repeat(2,1fr)}}}}",
             "</style></head><body>",
             "<div class=\"topbar\">",
-            "<div class=\"brand\"><img src=\"/logo.png\" class=\"logo-img\" alt=\"SHIELD-Prime\" onerror=\"this.style.display='none'\"/><div><div class=\"title\">{title}</div><div class=\"sub\">Autonomous CPU-First EDR / NDR / Binary Command Center &middot; Ed25519 + NIST PQ-WOTS+</div></div></div>",
+            "<div class=\"brand\"><img id=\"brand-logo\" src=\"/logo.png\" class=\"logo-img\" alt=\"SHIELD-Prime\"/><div><div class=\"title\">{title}</div><div class=\"sub\">Autonomous CPU-First EDR / NDR / Binary Command Center &middot; Ed25519 Signed Ingest</div></div></div>",
             "<div class=\"pills\">",
             "<span id=\"ws-pill\" class=\"pill live\">&#9679; WS LOOPBACK</span>",
             "<span class=\"pill air\">AIR-GAPPED</span>",
-            "<a class=\"pill btn\" href=\"/metrics\" target=\"_blank\">Prometheus /metrics</a>",
-            "<a class=\"pill btn\" href=\"/api/state\" target=\"_blank\">JSON Report</a>",
+            "<a class=\"pill btn\" href=\"/metrics\" target=\"_blank\" rel=\"noopener\">Prometheus /metrics</a>",
+            "<a class=\"pill btn\" href=\"/api/state\" target=\"_blank\" rel=\"noopener\">JSON Report</a>",
             "<span class=\"pill mono\">CHAIN: {short_tip}</span>",
             "<span id=\"me-pill\" class=\"pill mono\" style=\"display:none\"></span>",
-            "<a id=\"logout-btn\" class=\"pill btn\" href=\"#\" onclick=\"doLogout();return false\" style=\"display:none\">Logout</a>",
+            "<a id=\"logout-btn\" class=\"pill btn\" href=\"#\" style=\"display:none\">Logout</a>",
             "</div></div>",
             "<div class=\"tabs\">",
-            "<div class=\"tab active\" onclick=\"showTab('soc',this)\">&#128737; Live SOC &amp; Forensics</div>",
-            "<div class=\"tab\" onclick=\"showTab('nodes',this)\">&#128421; Connect Nodes &amp; Fleet</div>",
-            "<div class=\"tab\" onclick=\"showTab('users',this)\">&#128101; Users &amp; RBAC</div>",
-            "<div class=\"tab\" onclick=\"showTab('audit',this)\">&#128220; Admin Audit Chain</div>",
+            "<div class=\"tab active\" data-tab=\"soc\">&#128737; Live SOC &amp; Forensics</div>",
+            "<div class=\"tab\" data-tab=\"nodes\">&#128421; Connect Nodes &amp; Fleet</div>",
+            "<div class=\"tab\" data-tab=\"users\">&#128101; Users &amp; RBAC</div>",
+            "<div class=\"tab\" data-tab=\"audit\">&#128220; Admin Audit Chain</div>",
             "</div>",
             "<div id=\"pane-soc\" class=\"pane active\">",
             "<div class=\"fleet-bar\">",
-            "<input id=\"host-search\" class=\"fleet-search\" placeholder=\"&#128269; Search host, ID, or tag (100+ ready)...\" oninput=\"filterHostList(this.value)\"/>",
-            "<select id=\"host-select\" class=\"fleet-sel\" onchange=\"filterHost(this.value,null)\"></select>",
+            "<input id=\"host-search\" class=\"fleet-search\" placeholder=\"&#128269; Search host, ID, or tag (100+ ready)...\"/>",
+            "<select id=\"host-select\" class=\"fleet-sel\"></select>",
             "<span id=\"fleet-count\" class=\"pill mono\"></span>",
-            "<select id=\"poll-select\" class=\"fleet-sel\" style=\"min-width:165px;flex:0\" onchange=\"setPollInterval(Number(this.value))\" title=\"Dashboard Auto-Refresh Interval\">",
+            "<select id=\"poll-select\" class=\"fleet-sel\" style=\"min-width:165px;flex:0\" title=\"Dashboard Auto-Refresh Interval\">",
             "<option value=\"1000\">Refresh: 1s</option>",
             "<option value=\"3000\" selected>Refresh: 3s</option>",
             "<option value=\"5000\">Refresh: 5s</option>",
@@ -838,7 +900,7 @@ pub fn render_offline_dashboard_html_with_fleet(
             "<div class=\"box\"><div class=\"box-hdr\"><span>Confidence &amp; Novelty Telemetry</span><span class=\"mono\" style=\"font-size:12px;color:var(--muted)\">Red: Confidence % &middot; Cyan: Novelty %</span></div><canvas id=\"chart\" class=\"area\"></canvas></div>",
             "<div class=\"box\"><div class=\"box-hdr\"><span>Severity Distribution</span><span class=\"mono\" style=\"font-size:12px;color:var(--muted)\">Selected Scope</span></div><div class=\"donut-wrap\"><canvas id=\"donut\" class=\"donut\"></canvas><div id=\"donut-leg\" class=\"legend\"></div></div></div>",
             "<div class=\"box\"><div class=\"box-hdr\"><span>Diagnostics &amp; Noisy Rules</span><span class=\"ok\">VERIFIED</span></div>",
-            "<div class=\"diag-row\"><span>Ed25519 + NIST PQ-WOTS+</span><span class=\"ok\">RFC 8032 OK</span></div>",
+            "<div class=\"diag-row\"><span>Ed25519 Signed Ingest</span><span class=\"ok\">RFC 8032 OK</span></div>",
             "<div class=\"diag-row\"><span>RulePack (SHRL v2)</span><span class=\"ok\">YARA / Sigma / Suricata</span></div>",
             "<div class=\"diag-row\"><span>ByteScope + Hotspots</span><span class=\"ok\">8 MiB Xor8 + NEON</span></div>",
             "{noisy_html}",
@@ -846,113 +908,31 @@ pub fn render_offline_dashboard_html_with_fleet(
             "<div class=\"tbl-wrap\">",
             "<div class=\"sev-bar\"><div class=\"sev-pills\">",
             "<span class=\"mono\" style=\"font-size:12px;color:var(--muted);margin-right:4px\">SEVERITY FILTER:</span>",
-            "<button class=\"sev-btn active\" data-sev=\"\" onclick=\"filterSev('',this)\">All</button>",
-            "<button class=\"sev-btn s-crit\" data-sev=\"crit\" onclick=\"filterSev('crit',this)\">Critical</button>",
-            "<button class=\"sev-btn s-high\" data-sev=\"high\" onclick=\"filterSev('high',this)\">High</button>",
-            "<button class=\"sev-btn s-med\" data-sev=\"med\" onclick=\"filterSev('med',this)\">Medium</button>",
-            "<button class=\"sev-btn s-info\" data-sev=\"info\" onclick=\"filterSev('info',this)\">Info</button>",
+            "<button class=\"sev-btn active\" data-sev=\"\">All</button>",
+            "<button class=\"sev-btn s-crit\" data-sev=\"crit\">Critical</button>",
+            "<button class=\"sev-btn s-high\" data-sev=\"high\">High</button>",
+            "<button class=\"sev-btn s-med\" data-sev=\"med\">Medium</button>",
+            "<button class=\"sev-btn s-info\" data-sev=\"info\">Info</button>",
             "</div><span id=\"sev-count\" class=\"mono\" style=\"font-size:12.5px;color:var(--muted)\"></span></div>",
             "<table><thead><tr><th>Incident</th><th>Severity</th><th>Confidence</th><th>Novelty</th><th>Action</th><th>MITRE / Rules</th><th>Summary &amp; Forensic Path</th></tr></thead>",
             "<tbody id=\"rows\">{rows}</tbody></table></div>",
             "</div>",
             "<div id=\"pane-nodes\" class=\"pane\">",
-            "<div class=\"box\" style=\"margin-bottom:14px\"><div class=\"box-hdr\"><span>Connect New Machine (One-Time Invite + Ed25519 &amp; PQ-WOTS+ Pinning)</span><span class=\"mono\" style=\"color:var(--cyan)\">TTL: 10 min</span></div>",
-            "<div class=\"form-row\"><input id=\"node-tag\" class=\"inp\" value=\"prod-linux-01\" placeholder=\"Environment Tag\"/><button class=\"btn-pri\" onclick=\"genInvite()\">Generate One-Time Invite Command</button><span id=\"node-msg\" class=\"mono\" style=\"font-size:12.5px;color:#94a3b8\"></span></div>",
+            "<div class=\"box\" style=\"margin-bottom:14px\"><div class=\"box-hdr\"><span>Connect New Machine (One-Time Invite + Ed25519 Key Pinning)</span><span class=\"mono\" style=\"color:var(--cyan)\">TTL: 10 min</span></div>",
+            "<div class=\"form-row\"><input id=\"node-tag\" class=\"inp\" value=\"prod-linux-01\" placeholder=\"Environment Tag\"/><button id=\"btn-gen-invite\" class=\"btn-pri\">Generate One-Time Invite Command</button><span id=\"node-msg\" class=\"mono\" style=\"font-size:12.5px;color:#94a3b8\"></span></div>",
             "<div id=\"invite-cmd\" class=\"cmd-box\"></div></div>",
-            "<div class=\"tbl-wrap\"><table><thead><tr><th>Host ID</th><th>Hostname</th><th>Tag</th><th>Status</th><th>Action</th></tr></thead><tbody id=\"nodes-body\"><tr><td colspan=\"5\" style=\"color:#94a3b8\">Click Refresh or enroll a machine to see pinned nodes.</td></tr></tbody></table></div>",
+            "<div class=\"tbl-wrap\"><table><thead><tr><th>Host ID</th><th>Hostname</th><th>Tag</th><th>Status</th><th>Action</th></tr></thead><tbody id=\"nodes-body\"><tr><td colspan=\"5\" style=\"color:#94a3b8\">Enroll a machine to see pinned nodes.</td></tr></tbody></table></div>",
             "</div>",
             "<div id=\"pane-users\" class=\"pane\">",
             "<div class=\"box\" style=\"margin-bottom:14px\"><div class=\"box-hdr\"><span>Create User (Forced Password Change on First Login)</span><span class=\"mono\" style=\"color:var(--muted)\">PBKDF2-HMAC-SHA256 600k</span></div>",
-            "<div class=\"form-row\"><input id=\"nu-name\" class=\"inp\" placeholder=\"Username\"/><span style=\"position:relative;display:inline-flex;align-items:center\"><input id=\"nu-pass\" class=\"inp\" type=\"password\" placeholder=\"Temp Password (8+ chars)\" style=\"padding-right:36px\"/><button type=\"button\" onclick=\"var e=document.getElementById('nu-pass');e.type=e.type==='password'?'text':'password';this.style.color=e.type==='text'?'#22d3ee':'#94a3b8';\" style=\"position:absolute;right:8px;background:none;border:none;color:#94a3b8;cursor:pointer;font-size:15px\" title=\"Show/Hide\">&#128065;</button></span><select id=\"nu-role\" class=\"inp\"><option value=\"viewer\">Viewer</option><option value=\"auditor\">Auditor</option><option value=\"analyst\">Analyst</option><option value=\"admin\">Admin</option></select><button class=\"btn-pri\" onclick=\"createUser()\">Create User</button><span id=\"user-msg\" class=\"mono\" style=\"font-size:12.5px;color:#94a3b8\"></span></div></div>",
+            "<div class=\"form-row\"><input id=\"nu-name\" class=\"inp\" placeholder=\"Username\"/><span style=\"position:relative;display:inline-flex;align-items:center\"><input id=\"nu-pass\" class=\"inp\" type=\"password\" placeholder=\"Temp Password (8+ chars)\" style=\"padding-right:36px\"/><button id=\"btn-nu-eye\" type=\"button\" style=\"position:absolute;right:8px;background:none;border:none;color:#94a3b8;cursor:pointer;font-size:15px\" title=\"Show/Hide\">&#128065;</button></span><select id=\"nu-role\" class=\"inp\"><option value=\"viewer\">Viewer</option><option value=\"auditor\">Auditor</option><option value=\"analyst\">Analyst</option><option value=\"admin\">Admin</option></select><button id=\"btn-create-user\" class=\"btn-pri\">Create User</button><span id=\"user-msg\" class=\"mono\" style=\"font-size:12.5px;color:#94a3b8\"></span></div></div>",
             "<div class=\"tbl-wrap\"><table><thead><tr><th>Username</th><th>Role</th><th>Password Rotation</th></tr></thead><tbody id=\"users-body\"></tbody></table></div>",
             "</div>",
             "<div id=\"pane-audit\" class=\"pane\">",
             "<div class=\"tbl-wrap\"><table><thead><tr><th>SHA-256 Chain Hash</th><th>Audit Event</th></tr></thead><tbody id=\"audit-body\"></tbody></table></div>",
             "</div>",
-            "<script>(function(){{",
-            "var CSRF=sessionStorage.getItem('csrf')||'';",
-            "var FLEET={fleet_json};",
-            "var ALL_PTS={chart_pts};",
-            "var ACTIVE_HOST='';",
-            "var ACTIVE_SEV='';",
-            "var POLL_TIMER=null;",
-            "window.showTab=function(name,el){{document.querySelectorAll('.pane').forEach(function(p){{p.classList.remove('active');}});document.querySelectorAll('.tab').forEach(function(t){{t.classList.remove('active');}});document.getElementById('pane-'+name).classList.add('active');el.classList.add('active');if(name==='nodes')loadNodes();if(name==='users')loadUsers();if(name==='audit')loadAudit();if(name==='soc')renderScope();}};",
-            "async function initMe(){{try{{var r=await fetch('/api/me');if(r.ok){{var d=await r.json();CSRF=d.csrf;sessionStorage.setItem('csrf',CSRF);var mp=document.getElementById('me-pill');mp.textContent=d.username+' ('+d.role+')';mp.style.display='inline-block';document.getElementById('logout-btn').style.display='inline-block';}}}}catch(_e){{}}}}",
-            "initMe();",
-            "window.doLogout=async function(){{await fetch('/api/logout',{{method:'POST'}});sessionStorage.removeItem('csrf');location.href='/login';}};",
-            "window.genInvite=async function(){{var tag=document.getElementById('node-tag').value||'node';var r=await fetch('/api/nodes/invite',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':CSRF}},body:JSON.stringify({{env_tag:tag}})}});var d=await r.json();var box=document.getElementById('invite-cmd');if(d.invite_token){{box.style.display='block';box.textContent='./target/release/shield-cli enroll --hub '+location.host+' --token '+d.invite_token+' --tag '+tag+' ./node_keys';document.getElementById('node-msg').textContent='One-time token created (valid 10m)';}}else{{document.getElementById('node-msg').textContent='Error: '+(d.error||r.status);}}}};",
-            "async function loadNodes(){{var r=await fetch('/api/nodes');if(!r.ok)return;var list=await r.json();var tb=document.getElementById('nodes-body');tb.innerHTML=list.length?list.map(function(n){{var btn=n.status==='Active'?'<button class=\"btn-red\" onclick=\"revokeNode(\\''+n.host_id+'\\')\">Revoke</button>':'<button class=\"btn-pri\" onclick=\"reactivateNode(\\''+n.host_id+'\\')\">Reactivate</button>';return '<tr><td><code>'+n.host_id+'</code></td><td>'+n.hostname+'</td><td><span class=\"chip\">'+n.env_tag+'</span></td><td><span class=\"badge '+(n.status==='Active'?'info':'crit')+'\">'+n.status+'</span></td><td>'+btn+'</td></tr>';}}).join(''):'<tr><td colspan=\"5\" style=\"color:#94a3b8\">No remote nodes enrolled yet. Generate an invite above.</td></tr>';}};",
-            "window.revokeNode=async function(hid){{await fetch('/api/nodes/revoke',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':CSRF}},body:JSON.stringify({{host_id:hid}})}});loadNodes();}};",
-            "window.reactivateNode=async function(hid){{await fetch('/api/nodes/reactivate',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':CSRF}},body:JSON.stringify({{host_id:hid}})}});loadNodes();}};",
-            "async function loadUsers(){{var r=await fetch('/api/users');if(!r.ok){{document.getElementById('users-body').innerHTML='<tr><td colspan=\"3\" style=\"color:#fb7185\">Admin role required</td></tr>';return;}}var list=await r.json();document.getElementById('users-body').innerHTML=list.map(function(u){{return '<tr><td><code>'+u.username+'</code></td><td><span class=\"chip\">'+u.role+'</span></td><td>'+(u.must_change_password?'<span class=\"badge med\">MUST CHANGE</span>':'<span class=\"badge info\">OK</span>')+'</td></tr>';}}).join('');}};",
-            "window.createUser=async function(){{var u=document.getElementById('nu-name').value,p=document.getElementById('nu-pass').value,role=document.getElementById('nu-role').value;var r=await fetch('/api/users',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':CSRF}},body:JSON.stringify({{username:u,password:p,role:role}})}});var d=await r.json();document.getElementById('user-msg').textContent=d.ok?'User created!':'Error: '+(d.error||r.status);if(d.ok)loadUsers();}};",
-            "async function loadAudit(){{var r=await fetch('/api/audit');if(!r.ok)return;var list=await r.json();document.getElementById('audit-body').innerHTML=list.reverse().map(function(a){{return '<tr><td><code>'+a.chain_hash.slice(0,24)+'...</code></td><td class=\"mono\">'+JSON.stringify(a.event)+'</td></tr>';}}).join('');}};",
-            "window.copyAllow=function(r){{if(navigator.clipboard)navigator.clipboard.writeText('rule:'+r);alert('Copied allowlist rule: rule:'+r);}};",
-            "function hostHealth(m){{var now=Math.floor(Date.now()/1000);var age=m.last_seen_epoch?Math.max(0,now-m.last_seen_epoch):0;if(age>180)return {{cls:'off',lbl:'OFFLINE',age:age}};if(age>90||m.ring_drops>0)return {{cls:'warn',lbl:'STALE',age:age}};return {{cls:'ok',lbl:'ONLINE',age:age}};}}",
-            "window.filterHost=function(hid,el){{ACTIVE_HOST=hid;var sel=document.getElementById('host-select');if(sel&&sel.value!==hid)sel.value=hid;document.querySelectorAll('#fleet-pills .node').forEach(function(n){{n.classList.toggle('active',(n.getAttribute('data-hid')||'')===hid);}});renderScope();}};",
-            "window.filterHostList=function(q){{var ql=(q||'').toLowerCase();var list=FLEET.filter(function(m){{return !ql||(m.hostname||'').toLowerCase().indexOf(ql)!==-1||(m.host_id||'').toLowerCase().indexOf(ql)!==-1||(m.env_tag||'').toLowerCase().indexOf(ql)!==-1;}});",
-            "var sel=document.getElementById('host-select');if(sel){{sel.innerHTML='<option value=\"\">All Hosts ('+FLEET.length+')</option>'+list.map(function(m){{var hh=hostHealth(m);return '<option value=\"'+m.host_id+'\">['+hh.lbl+'] '+m.hostname+' ['+m.env_tag+'] ('+(m.cpu_cores||1)+'C, '+(m.rss_mb||0).toFixed(1)+' MiB)</option>';}}).join('');sel.value=ACTIVE_HOST;}}",
-            "var fc=document.getElementById('fleet-count');if(fc)fc.textContent=list.length+' / '+FLEET.length+' hosts shown';",
-            "var fp=document.getElementById('fleet-pills');if(fp){{var html='<div class=\"node'+(ACTIVE_HOST===''?' active':'')+'\" data-hid=\"\" onclick=\"filterHost(\\'\\',this)\"><b>All Hosts ('+FLEET.length+')</b></div>';list.slice(0,8).forEach(function(m){{var hh=hostHealth(m);var act=ACTIVE_HOST===m.host_id?' active':'';html+='<div class=\"node'+act+'\" data-hid=\"'+m.host_id+'\" onclick=\"filterHost(\\''+m.host_id+'\\',this)\"><span class=\"dot '+hh.cls+'\" title=\"'+hh.lbl+' ('+hh.age+'s ago)\"></span><b>'+m.hostname+'</b> <span class=\"chip muted\">'+m.env_tag+'</span> <span class=\"mono\">'+hh.lbl+' &middot; '+(m.cpu_cores||1)+'C &middot; '+(m.rss_mb||0).toFixed(1)+' MiB</span></div>';}});if(list.length>8)html+='<div class=\"node\" style=\"cursor:default;color:var(--muted)\">+'+(list.length-8)+' more in dropdown</div>';fp.innerHTML=html;}}}};",
-            "filterHostList('');",
-            "function updateSysBar(){{var nodes=ACTIVE_HOST?FLEET.filter(function(m){{return m.host_id===ACTIVE_HOST;}}):FLEET;if(!nodes.length)return;",
-            "var cores=nodes.reduce(function(a,m){{return a+(m.cpu_cores||0);}},0);",
-            "var ramT=nodes.reduce(function(a,m){{return a+(m.ram_total_gb||0);}},0);var ramU=nodes.reduce(function(a,m){{return a+(m.ram_used_gb||0);}},0);",
-            "var dT=nodes.reduce(function(a,m){{return a+(m.disk_total_gb||0);}},0);var dF=nodes.reduce(function(a,m){{return a+(m.disk_free_gb||0);}},0);",
-            "var rss=nodes.reduce(function(a,m){{return a+(m.rss_mb||0);}},0);",
-            "var eps=nodes.reduce(function(a,m){{return a+(m.ev_per_sec||0);}},0);",
-            "var p95=nodes.reduce(function(a,m){{return a+(m.p95_us||0);}},0)/nodes.length;",
-            "document.getElementById('s-os').textContent=nodes.length===1?(nodes[0].hostname+' ('+(nodes[0].os_arch||'os')+')'):('Fleet ('+nodes.length+' hosts)');",
-            "document.getElementById('s-cpu').textContent=cores+' CPU cores';",
-            "document.getElementById('s-ram').textContent=ramT>0?(ramU>0?ramU.toFixed(1)+' / '+ramT.toFixed(0)+' GiB':ramT.toFixed(0)+' GiB total'):'N/A';",
-            "document.getElementById('g-ram').style.width=(ramT>0&&ramU>0?Math.min(100,ramU/ramT*100):25).toFixed(0)+'%';",
-            "var dPct=dT>0?Math.min(100,((dT-dF)/dT)*100):0;",
-            "document.getElementById('s-disk').textContent=dT>0?(dF.toFixed(0)+' GiB free / '+dT.toFixed(0)+' GiB'):'N/A';",
-            "document.getElementById('g-disk').style.width=dPct.toFixed(0)+'%';",
-            "document.getElementById('g-disk').style.background=dPct>85?'#f43f5e':'linear-gradient(90deg,#10b981,#22d3ee)';",
-            "document.getElementById('s-rss').textContent=rss.toFixed(1)+' MiB RSS';",
-            "var hh0=hostHealth(nodes[0]);",
-            "document.getElementById('s-time').textContent=(nodes[0].server_time_utc||'-');",
-            "var locT=nodes[0].last_seen_epoch?new Date(nodes[0].last_seen_epoch*1000).toLocaleTimeString():'-';",
-            "document.getElementById('s-seen').textContent=hh0.lbl+' · Last reply (local): '+locT+' ('+hh0.age+'s ago)';",
-            "document.getElementById('s-seen').style.color=hh0.cls==='off'?'#fb7185':(hh0.cls==='warn'?'#fbbf24':'#34d399');",
-            "document.getElementById('k-p95').innerHTML=p95.toFixed(1)+' &micro;s';",
-            "document.getElementById('k-eps').textContent=(eps<10?eps.toFixed(2):eps.toFixed(0))+' ev/s ('+(ACTIVE_HOST?'selected host':'fleet')+')';}}",
-            "function drawArea(pts){{var c=document.getElementById('chart');if(!c)return;var dpr=window.devicePixelRatio||1;var r=c.getBoundingClientRect();if(r.width<10)return;c.width=r.width*dpr;c.height=r.height*dpr;var ctx=c.getContext('2d');ctx.scale(dpr,dpr);var w=r.width,h=r.height;ctx.clearRect(0,0,w,h);",
-            "ctx.strokeStyle='#1e293b';ctx.fillStyle='#64748b';ctx.font='11px ui-monospace,monospace';ctx.lineWidth=1;for(var g=0;g<=4;g++){{var y=16+(h-34)*(g/4);ctx.beginPath();ctx.moveTo(34,y);ctx.lineTo(w-8,y);ctx.stroke();ctx.fillText((100-g*25)+'%',2,y+4);}}",
-            "if(!pts.length)return;",
-            "function plot(key,col,fill){{ctx.beginPath();for(var i=0;i<pts.length;i++){{var x=pts.length===1?(w+26)/2:38+(i/(pts.length-1))*(w-50);var y=h-18-(pts[i][key]/100)*(h-34);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}}ctx.strokeStyle=col;ctx.lineWidth=2.6;ctx.stroke();ctx.lineTo(pts.length===1?(w+26)/2:w-12,h-18);ctx.lineTo(38,h-18);ctx.closePath();ctx.fillStyle=fill;ctx.fill();",
-            "for(var j=0;j<pts.length;j++){{var px=pts.length===1?(w+26)/2:38+(j/(pts.length-1))*(w-50);var py=h-18-(pts[j][key]/100)*(h-34);ctx.beginPath();ctx.arc(px,py,3.5,0,Math.PI*2);ctx.fillStyle=col;ctx.fill();}}}}",
-            "plot('n','#22d3ee','rgba(34,211,238,0.14)');plot('c','#f43f5e','rgba(244,63,94,0.18)');}}",
-            "function drawDonut(pts){{var c=document.getElementById('donut');if(!c)return;var dpr=window.devicePixelRatio||1;c.width=170*dpr;c.height=170*dpr;var ctx=c.getContext('2d');ctx.scale(dpr,dpr);ctx.clearRect(0,0,170,170);",
-            "var cnt={{crit:0,high:0,med:0,info:0}};pts.forEach(function(p){{cnt[p.s]=(cnt[p.s]||0)+1;}});var tot=pts.length||1;",
-            "var segs=[['Critical',cnt.crit,'#f43f5e'],['High',cnt.high,'#fb923c'],['Medium',cnt.med,'#f59e0b'],['Info / Clean',cnt.info,'#22d3ee']];",
-            "var ang=-Math.PI/2;segs.forEach(function(s){{if(!s[1])return;var da=(s[1]/tot)*Math.PI*2;ctx.beginPath();ctx.arc(85,85,68,ang,ang+da);ctx.arc(85,85,44,ang+da,ang,true);ctx.closePath();ctx.fillStyle=s[2];ctx.fill();ang+=da;}});",
-            "if(!pts.length){{ctx.beginPath();ctx.arc(85,85,68,0,Math.PI*2);ctx.arc(85,85,44,Math.PI*2,0,true);ctx.fillStyle='#1e293b';ctx.fill();}}",
-            "ctx.fillStyle='#f8fafc';ctx.font='bold 24px -apple-system,sans-serif';ctx.textAlign='center';ctx.fillText(String(pts.length),85,92);",
-            "document.getElementById('donut-leg').innerHTML=segs.map(function(s){{return '<div class=\"leg-row\"><span class=\"leg-dot\" style=\"background:'+s[2]+'\"></span><span>'+s[0]+': <b>'+s[1]+'</b></span></div>';}}).join('');}}",
-            "window.filterSev=function(sev,el){{ACTIVE_SEV=sev;document.querySelectorAll('.sev-btn').forEach(function(b){{b.classList.toggle('active',(b.getAttribute('data-sev')||'')===sev);}});renderScope();}};",
-            "function renderScope(){{var trs=document.querySelectorAll('#rows tr');var shown=0,hostTot=0;trs.forEach(function(tr){{var h=tr.getAttribute('data-host')||'';var s=tr.getAttribute('data-sev')||'info';var hostOk=(!ACTIVE_HOST||h===ACTIVE_HOST||tr.innerText.indexOf(ACTIVE_HOST)!==-1);if(hostOk)hostTot++;var sevOk=(!ACTIVE_SEV||s===ACTIVE_SEV);var vis=hostOk&&sevOk;tr.style.display=vis?'':'none';if(vis)shown++;}});",
-            "var scEl=document.getElementById('sev-count');if(scEl)scEl.textContent='Showing '+shown+' of '+hostTot+' events';",
-            "var sc=ALL_PTS.filter(function(p){{return (!ACTIVE_HOST||p.h===ACTIVE_HOST)&&(!ACTIVE_SEV||p.s===ACTIVE_SEV);}});",
-            "document.getElementById('k-total').textContent=String(sc.length);",
-            "document.getElementById('k-hc').textContent=String(sc.filter(function(p){{return p.s==='crit'||p.s==='high';}}).length);",
-            "document.getElementById('k-enf').textContent=String(sc.filter(function(p){{return p.e===1;}}).length);",
-            "updateSysBar();drawArea(sc);drawDonut(sc);}}",
-            "renderScope();window.addEventListener('resize',renderScope);",
-            "async function pollState(){{try{{var r=await fetch('/api/state');if(!r.ok)return;var d=await r.json();if(Array.isArray(d.fleet)&&d.fleet.length){{FLEET=d.fleet;var qEl=document.getElementById('host-search');filterHostList(qEl?qEl.value:'');updateSysBar();}}}}catch(_e){{}}}}",
-            "window.setPollInterval=function(ms){{if(POLL_TIMER){{clearInterval(POLL_TIMER);POLL_TIMER=null;}}if(ms>0){{pollState();POLL_TIMER=setInterval(pollState,ms);}}}};",
-            "setPollInterval(3000);",
-            "if(location.protocol.startsWith('http')){{try{{var ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');var pill=document.getElementById('ws-pill');",
-            "ws.onopen=function(){{if(pill)pill.textContent='● WS LIVE';}};",
-            "ws.onclose=function(){{if(pill){{pill.textContent='○ WS OFFLINE';pill.style.color='#f59e0b';}}}};",
-            "ws.onmessage=function(e){{var d=JSON.parse(e.data);var cf=(d.shield.confidence*100);var nv=(d.shield.novelty*100);var sev=d.event.severity>=10?'crit':(d.event.severity>=8?'high':(d.event.severity>=5?'med':'info'));",
-            "var hid=(d.event.id||'').split('-')[1]||'';ALL_PTS.push({{id:d.event.id,h:hid,s:sev,c:cf,n:nv,e:0}});if(ALL_PTS.length>60)ALL_PTS.shift();",
-            "var tb=document.getElementById('rows');var tr=document.createElement('tr');tr.setAttribute('data-host',hid);tr.setAttribute('data-sev',sev);",
-            "var tags=((d.threat&&d.threat.technique&&d.threat.technique.id)||[]).map(function(t){{return '<span class=\"chip\">'+t+'</span>';}}).join(' ');",
-            "tr.innerHTML='<td><code class=\"id\">'+d.event.id+'</code></td><td><span class=\"badge '+sev+'\">'+sev+'</span></td><td><div class=\"bar-wrap\"><div class=\"bar-fill '+sev+'\" style=\"width:'+cf.toFixed(1)+'%\"></div></div><span class=\"num\">'+cf.toFixed(1)+'%</span></td><td class=\"num\">'+d.shield.novelty.toFixed(2)+'</td><td><span class=\"act act-enf\">LIVE</span></td><td>'+tags+'</td><td class=\"sum\">'+d.message+'</td>';",
-            "tb.insertBefore(tr,tb.firstChild);renderScope();}};",
-            "}}catch(_e){{}}}}}})();</script></body></html>"
+            "<script id=\"shield-init\" type=\"application/json\">{{\"fleet\":{fleet_json},\"pts\":{chart_pts}}}</script>",
+            "<script src=\"/app.js\" defer></script></body></html>"
         ),
         title = escape_html(title),
         short_tip = escape_html(short_tip),
@@ -970,9 +950,430 @@ pub fn render_offline_dashboard_html_with_fleet(
     )
 }
 
+/// External JavaScript served at `/app.js` under strict CSP (`script-src 'self'`, no inline scripts).
+/// Renders all untrusted node/incident/user fields exclusively via DOM APIs (`createElement` + `textContent`).
+pub const DASHBOARD_APP_JS: &str = r#"(function(){
+'use strict';
+function el(tag,cls,txt){var e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined&&txt!==null)e.textContent=String(txt);return e;}
+function clear(node){while(node&&node.firstChild)node.removeChild(node.firstChild);}
+var initEl=document.getElementById('shield-init');
+var initData={fleet:[],pts:[]};
+try{if(initEl)initData=JSON.parse(initEl.textContent||'{}');}catch(_e){}
+var CSRF=sessionStorage.getItem('csrf')||'';
+var FLEET=Array.isArray(initData.fleet)?initData.fleet:[];
+var ALL_PTS=Array.isArray(initData.pts)?initData.pts:[];
+var ACTIVE_HOST='';
+var ACTIVE_SEV='';
+var POLL_TIMER=null;
+
+var logo=document.getElementById('brand-logo');
+if(logo)logo.addEventListener('error',function(){logo.style.display='none';});
+
+function showTab(name,tabEl){
+  document.querySelectorAll('.pane').forEach(function(p){p.classList.remove('active');});
+  document.querySelectorAll('.tab').forEach(function(t){t.classList.remove('active');});
+  var pane=document.getElementById('pane-'+name);
+  if(pane)pane.classList.add('active');
+  if(tabEl)tabEl.classList.add('active');
+  if(name==='nodes')loadNodes();
+  if(name==='users')loadUsers();
+  if(name==='audit')loadAudit();
+  if(name==='soc')renderScope();
+}
+document.querySelectorAll('.tab[data-tab]').forEach(function(t){
+  t.addEventListener('click',function(){showTab(t.getAttribute('data-tab')||'soc',t);});
+});
+
+async function initMe(){
+  try{
+    var r=await fetch('/api/me');
+    if(r.ok){
+      var d=await r.json();
+      CSRF=d.csrf||'';
+      sessionStorage.setItem('csrf',CSRF);
+      var mp=document.getElementById('me-pill');
+      if(mp){mp.textContent=d.username+' ('+d.role+')';mp.style.display='inline-block';}
+      var lb=document.getElementById('logout-btn');
+      if(lb)lb.style.display='inline-block';
+    }
+  }catch(_e){}
+}
+initMe();
+
+var logoutBtn=document.getElementById('logout-btn');
+if(logoutBtn)logoutBtn.addEventListener('click',async function(ev){
+  ev.preventDefault();
+  await fetch('/api/logout',{method:'POST',headers:{'X-CSRF-Token':CSRF}});
+  sessionStorage.removeItem('csrf');
+  location.href='/login';
+});
+
+var genBtn=document.getElementById('btn-gen-invite');
+if(genBtn)genBtn.addEventListener('click',async function(){
+  var tag=(document.getElementById('node-tag').value||'node').trim();
+  var r=await fetch('/api/nodes/invite',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify({env_tag:tag})});
+  var d=await r.json();
+  var box=document.getElementById('invite-cmd');
+  var msg=document.getElementById('node-msg');
+  if(d.invite_token){
+    box.style.display='block';
+    box.textContent='./target/release/shield-cli enroll --hub '+location.host+' --token '+d.invite_token+' --tag '+tag+' ./node_keys';
+    msg.textContent='One-time token created (valid 10m)';
+  }else{
+    msg.textContent='Error: '+(d.error||r.status);
+  }
+});
+
+async function nodeAction(path,hid){
+  await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify({host_id:hid})});
+  loadNodes();
+}
+
+async function loadNodes(){
+  var r=await fetch('/api/nodes');
+  if(!r.ok)return;
+  var list=await r.json();
+  var tb=document.getElementById('nodes-body');
+  clear(tb);
+  if(!list.length){
+    var tr=el('tr');var td=el('td',null,'No remote nodes enrolled yet. Generate an invite above.');
+    td.colSpan=5;td.style.color='#94a3b8';tr.appendChild(td);tb.appendChild(tr);return;
+  }
+  list.forEach(function(n){
+    var tr=el('tr');
+    var tdId=el('td');tdId.appendChild(el('code',null,n.host_id));tr.appendChild(tdId);
+    tr.appendChild(el('td',null,n.hostname));
+    var tdTag=el('td');tdTag.appendChild(el('span','chip',n.env_tag));tr.appendChild(tdTag);
+    var tdSt=el('td');tdSt.appendChild(el('span','badge '+(n.status==='Active'?'info':'crit'),n.status));tr.appendChild(tdSt);
+    var tdAct=el('td');
+    var btn=el('button',n.status==='Active'?'btn-red':'btn-pri',n.status==='Active'?'Revoke':'Reactivate');
+    btn.addEventListener('click',function(){nodeAction(n.status==='Active'?'/api/nodes/revoke':'/api/nodes/reactivate',n.host_id);});
+    tdAct.appendChild(btn);tr.appendChild(tdAct);
+    tb.appendChild(tr);
+  });
+}
+
+async function loadUsers(){
+  var r=await fetch('/api/users');
+  var tb=document.getElementById('users-body');
+  clear(tb);
+  if(!r.ok){
+    var tr=el('tr');var td=el('td',null,'Admin role required');
+    td.colSpan=3;td.style.color='#fb7185';tr.appendChild(td);tb.appendChild(tr);return;
+  }
+  var list=await r.json();
+  list.forEach(function(u){
+    var tr=el('tr');
+    var tdU=el('td');tdU.appendChild(el('code',null,u.username));tr.appendChild(tdU);
+    var tdR=el('td');tdR.appendChild(el('span','chip',u.role));tr.appendChild(tdR);
+    var tdP=el('td');tdP.appendChild(el('span','badge '+(u.must_change_password?'med':'info'),u.must_change_password?'MUST CHANGE':'OK'));tr.appendChild(tdP);
+    tb.appendChild(tr);
+  });
+}
+
+var eyeBtn=document.getElementById('btn-nu-eye');
+if(eyeBtn)eyeBtn.addEventListener('click',function(){
+  var inp=document.getElementById('nu-pass');
+  if(!inp)return;
+  inp.type=inp.type==='password'?'text':'password';
+  eyeBtn.style.color=inp.type==='text'?'#22d3ee':'#94a3b8';
+});
+
+var createUserBtn=document.getElementById('btn-create-user');
+if(createUserBtn)createUserBtn.addEventListener('click',async function(){
+  var u=document.getElementById('nu-name').value;
+  var p=document.getElementById('nu-pass').value;
+  var role=document.getElementById('nu-role').value;
+  var r=await fetch('/api/users',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':CSRF},body:JSON.stringify({username:u,password:p,role:role})});
+  var d=await r.json();
+  document.getElementById('user-msg').textContent=d.ok?'User created!':'Error: '+(d.error||r.status);
+  if(d.ok)loadUsers();
+});
+
+async function loadAudit(){
+  var r=await fetch('/api/audit');
+  if(!r.ok)return;
+  var list=await r.json();
+  var tb=document.getElementById('audit-body');
+  clear(tb);
+  list.slice().reverse().forEach(function(a){
+    var tr=el('tr');
+    var tdH=el('td');tdH.appendChild(el('code',null,(a.chain_hash||'').slice(0,24)+'...'));tr.appendChild(tdH);
+    tr.appendChild(el('td','mono',JSON.stringify(a.event||{})));
+    tb.appendChild(tr);
+  });
+}
+
+document.querySelectorAll('.allow-copy').forEach(function(a){
+  a.addEventListener('click',function(ev){
+    ev.preventDefault();
+    var r=a.getAttribute('data-rule')||'';
+    if(navigator.clipboard)navigator.clipboard.writeText('rule:'+r);
+    alert('Copied allowlist rule: rule:'+r);
+  });
+});
+
+function hostHealth(m){
+  var now=Math.floor(Date.now()/1000);
+  var age=m.last_seen_epoch?Math.max(0,now-m.last_seen_epoch):0;
+  if(age>180)return {cls:'off',lbl:'OFFLINE',age:age};
+  if(age>90||m.ring_drops>0)return {cls:'warn',lbl:'STALE',age:age};
+  return {cls:'ok',lbl:'ONLINE',age:age};
+}
+
+function filterHost(hid){
+  ACTIVE_HOST=hid||'';
+  var sel=document.getElementById('host-select');
+  if(sel&&sel.value!==ACTIVE_HOST)sel.value=ACTIVE_HOST;
+  document.querySelectorAll('#fleet-pills .node').forEach(function(n){
+    n.classList.toggle('active',(n.getAttribute('data-hid')||'')===ACTIVE_HOST);
+  });
+  renderScope();
+}
+
+function filterHostList(q){
+  var ql=(q||'').toLowerCase();
+  var list=FLEET.filter(function(m){
+    return !ql||(m.hostname||'').toLowerCase().indexOf(ql)!==-1||(m.host_id||'').toLowerCase().indexOf(ql)!==-1||(m.env_tag||'').toLowerCase().indexOf(ql)!==-1;
+  });
+  var sel=document.getElementById('host-select');
+  if(sel){
+    clear(sel);
+    var allOpt=el('option',null,'All Hosts ('+FLEET.length+')');allOpt.value='';sel.appendChild(allOpt);
+    list.forEach(function(m){
+      var hh=hostHealth(m);
+      var opt=el('option',null,'['+hh.lbl+'] '+m.hostname+' ['+m.env_tag+'] ('+(m.cpu_cores||1)+'C, '+(m.rss_mb||0).toFixed(1)+' MiB)');
+      opt.value=m.host_id||'';
+      sel.appendChild(opt);
+    });
+    sel.value=ACTIVE_HOST;
+  }
+  var fc=document.getElementById('fleet-count');
+  if(fc)fc.textContent=list.length+' / '+FLEET.length+' hosts shown';
+  var fp=document.getElementById('fleet-pills');
+  if(fp){
+    clear(fp);
+    var allDiv=el('div','node'+(ACTIVE_HOST===''?' active':''));
+    allDiv.setAttribute('data-hid','');
+    allDiv.appendChild(el('b',null,'All Hosts ('+FLEET.length+')'));
+    allDiv.addEventListener('click',function(){filterHost('');});
+    fp.appendChild(allDiv);
+    list.slice(0,8).forEach(function(m){
+      var hh=hostHealth(m);
+      var d=el('div','node'+(ACTIVE_HOST===m.host_id?' active':''));
+      d.setAttribute('data-hid',m.host_id||'');
+      var dot=el('span','dot '+hh.cls);dot.title=hh.lbl+' ('+hh.age+'s ago)';d.appendChild(dot);
+      d.appendChild(el('b',null,m.hostname||'unknown'));
+      d.appendChild(document.createTextNode(' '));
+      d.appendChild(el('span','chip muted',m.env_tag||''));
+      d.appendChild(document.createTextNode(' '));
+      d.appendChild(el('span','mono',hh.lbl+' · '+(m.cpu_cores||1)+'C · '+(m.rss_mb||0).toFixed(1)+' MiB'));
+      d.addEventListener('click',function(){filterHost(m.host_id||'');});
+      fp.appendChild(d);
+    });
+    if(list.length>8){
+      var more=el('div','node','+'+(list.length-8)+' more in dropdown');
+      more.style.cursor='default';more.style.color='var(--muted)';fp.appendChild(more);
+    }
+  }
+}
+
+var hostSearch=document.getElementById('host-search');
+if(hostSearch)hostSearch.addEventListener('input',function(){filterHostList(hostSearch.value);});
+var hostSelect=document.getElementById('host-select');
+if(hostSelect)hostSelect.addEventListener('change',function(){filterHost(hostSelect.value);});
+var pollSelect=document.getElementById('poll-select');
+if(pollSelect)pollSelect.addEventListener('change',function(){setPollInterval(Number(pollSelect.value));});
+document.querySelectorAll('.sev-btn').forEach(function(b){
+  b.addEventListener('click',function(){
+    ACTIVE_SEV=b.getAttribute('data-sev')||'';
+    document.querySelectorAll('.sev-btn').forEach(function(x){x.classList.toggle('active',(x.getAttribute('data-sev')||'')===ACTIVE_SEV);});
+    renderScope();
+  });
+});
+
+function updateSysBar(){
+  var nodes=ACTIVE_HOST?FLEET.filter(function(m){return m.host_id===ACTIVE_HOST;}):FLEET;
+  if(!nodes.length)return;
+  var cores=nodes.reduce(function(a,m){return a+(m.cpu_cores||0);},0);
+  var ramT=nodes.reduce(function(a,m){return a+(m.ram_total_gb||0);},0);
+  var ramU=nodes.reduce(function(a,m){return a+(m.ram_used_gb||0);},0);
+  var dT=nodes.reduce(function(a,m){return a+(m.disk_total_gb||0);},0);
+  var dF=nodes.reduce(function(a,m){return a+(m.disk_free_gb||0);},0);
+  var rss=nodes.reduce(function(a,m){return a+(m.rss_mb||0);},0);
+  var eps=nodes.reduce(function(a,m){return a+(m.ev_per_sec||0);},0);
+  var p95=nodes.reduce(function(a,m){return a+(m.p95_us||0);},0)/nodes.length;
+  document.getElementById('s-os').textContent=nodes.length===1?(nodes[0].hostname+' ('+(nodes[0].os_arch||'os')+')'):('Fleet ('+nodes.length+' hosts)');
+  document.getElementById('s-cpu').textContent=cores+' CPU cores';
+  document.getElementById('s-ram').textContent=ramT>0?(ramU>0?ramU.toFixed(1)+' / '+ramT.toFixed(0)+' GiB':ramT.toFixed(0)+' GiB total'):'N/A';
+  document.getElementById('g-ram').style.width=(ramT>0&&ramU>0?Math.min(100,ramU/ramT*100):25).toFixed(0)+'%';
+  var dPct=dT>0?Math.min(100,((dT-dF)/dT)*100):0;
+  document.getElementById('s-disk').textContent=dT>0?(dF.toFixed(0)+' GiB free / '+dT.toFixed(0)+' GiB'):'N/A';
+  document.getElementById('g-disk').style.width=dPct.toFixed(0)+'%';
+  document.getElementById('g-disk').style.background=dPct>85?'#f43f5e':'linear-gradient(90deg,#10b981,#22d3ee)';
+  document.getElementById('s-rss').textContent=rss.toFixed(1)+' MiB RSS';
+  var hh0=hostHealth(nodes[0]);
+  document.getElementById('s-time').textContent=(nodes[0].server_time_utc||'-');
+  var locT=nodes[0].last_seen_epoch?new Date(nodes[0].last_seen_epoch*1000).toLocaleTimeString():'-';
+  var sSeen=document.getElementById('s-seen');
+  sSeen.textContent=hh0.lbl+' · Last reply (local): '+locT+' ('+hh0.age+'s ago)';
+  sSeen.style.color=hh0.cls==='off'?'#fb7185':(hh0.cls==='warn'?'#fbbf24':'#34d399');
+  document.getElementById('k-p95').textContent=p95.toFixed(1)+' \u00b5s';
+  document.getElementById('k-eps').textContent=(eps<10?eps.toFixed(2):eps.toFixed(0))+' ev/s ('+(ACTIVE_HOST?'selected host':'fleet')+')';
+}
+
+function drawArea(pts){
+  var c=document.getElementById('chart');if(!c)return;
+  var dpr=window.devicePixelRatio||1;var r=c.getBoundingClientRect();if(r.width<10)return;
+  c.width=r.width*dpr;c.height=r.height*dpr;
+  var ctx=c.getContext('2d');ctx.scale(dpr,dpr);var w=r.width,h=r.height;ctx.clearRect(0,0,w,h);
+  ctx.strokeStyle='#1e293b';ctx.fillStyle='#64748b';ctx.font='11px ui-monospace,monospace';ctx.lineWidth=1;
+  for(var g=0;g<=4;g++){var y=16+(h-34)*(g/4);ctx.beginPath();ctx.moveTo(34,y);ctx.lineTo(w-8,y);ctx.stroke();ctx.fillText((100-g*25)+'%',2,y+4);}
+  if(!pts.length)return;
+  function plot(key,col,fill){
+    ctx.beginPath();
+    for(var i=0;i<pts.length;i++){var x=pts.length===1?(w+26)/2:38+(i/(pts.length-1))*(w-50);var y=h-18-(pts[i][key]/100)*(h-34);if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}
+    ctx.strokeStyle=col;ctx.lineWidth=2.6;ctx.stroke();
+    ctx.lineTo(pts.length===1?(w+26)/2:w-12,h-18);ctx.lineTo(38,h-18);ctx.closePath();ctx.fillStyle=fill;ctx.fill();
+    for(var j=0;j<pts.length;j++){var px=pts.length===1?(w+26)/2:38+(j/(pts.length-1))*(w-50);var py=h-18-(pts[j][key]/100)*(h-34);ctx.beginPath();ctx.arc(px,py,3.5,0,Math.PI*2);ctx.fillStyle=col;ctx.fill();}
+  }
+  plot('n','#22d3ee','rgba(34,211,238,0.14)');plot('c','#f43f5e','rgba(244,63,94,0.18)');
+}
+
+function drawDonut(pts){
+  var c=document.getElementById('donut');if(!c)return;
+  var dpr=window.devicePixelRatio||1;c.width=170*dpr;c.height=170*dpr;
+  var ctx=c.getContext('2d');ctx.scale(dpr,dpr);ctx.clearRect(0,0,170,170);
+  var cnt={crit:0,high:0,med:0,info:0};pts.forEach(function(p){cnt[p.s]=(cnt[p.s]||0)+1;});var tot=pts.length||1;
+  var segs=[['Critical',cnt.crit,'#f43f5e'],['High',cnt.high,'#fb923c'],['Medium',cnt.med,'#f59e0b'],['Info / Clean',cnt.info,'#22d3ee']];
+  var ang=-Math.PI/2;segs.forEach(function(s){if(!s[1])return;var da=(s[1]/tot)*Math.PI*2;ctx.beginPath();ctx.arc(85,85,68,ang,ang+da);ctx.arc(85,85,44,ang+da,ang,true);ctx.closePath();ctx.fillStyle=s[2];ctx.fill();ang+=da;});
+  if(!pts.length){ctx.beginPath();ctx.arc(85,85,68,0,Math.PI*2);ctx.arc(85,85,44,Math.PI*2,0,true);ctx.fillStyle='#1e293b';ctx.fill();}
+  ctx.fillStyle='#f8fafc';ctx.font='bold 24px -apple-system,sans-serif';ctx.textAlign='center';ctx.fillText(String(pts.length),85,92);
+  var leg=document.getElementById('donut-leg');clear(leg);
+  segs.forEach(function(s){
+    var row=el('div','leg-row');var dot=el('span','leg-dot');dot.style.background=s[2];row.appendChild(dot);
+    var sp=el('span');sp.appendChild(document.createTextNode(s[0]+': '));sp.appendChild(el('b',null,s[1]));row.appendChild(sp);
+    leg.appendChild(row);
+  });
+}
+
+function renderScope(){
+  var trs=document.querySelectorAll('#rows tr');var shown=0,hostTot=0;
+  trs.forEach(function(tr){
+    var h=tr.getAttribute('data-host')||'';var s=tr.getAttribute('data-sev')||'info';
+    var hostOk=(!ACTIVE_HOST||h===ACTIVE_HOST||tr.textContent.indexOf(ACTIVE_HOST)!==-1);
+    if(hostOk)hostTot++;
+    var sevOk=(!ACTIVE_SEV||s===ACTIVE_SEV);
+    var vis=hostOk&&sevOk;
+    tr.style.display=vis?'':'none';
+    if(vis)shown++;
+  });
+  var scEl=document.getElementById('sev-count');if(scEl)scEl.textContent='Showing '+shown+' of '+hostTot+' events';
+  var sc=ALL_PTS.filter(function(p){return (!ACTIVE_HOST||p.h===ACTIVE_HOST)&&(!ACTIVE_SEV||p.s===ACTIVE_SEV);});
+  document.getElementById('k-total').textContent=String(sc.length);
+  document.getElementById('k-hc').textContent=String(sc.filter(function(p){return p.s==='crit'||p.s==='high';}).length);
+  document.getElementById('k-enf').textContent=String(sc.filter(function(p){return p.e===1;}).length);
+  updateSysBar();drawArea(sc);drawDonut(sc);
+}
+
+filterHostList('');
+renderScope();
+window.addEventListener('resize',renderScope);
+
+async function pollState(){
+  try{
+    var r=await fetch('/api/state');if(!r.ok)return;
+    var d=await r.json();
+    if(Array.isArray(d.fleet)&&d.fleet.length){FLEET=d.fleet;filterHostList(hostSearch?hostSearch.value:'');updateSysBar();}
+  }catch(_e){}
+}
+function setPollInterval(ms){
+  if(POLL_TIMER){clearInterval(POLL_TIMER);POLL_TIMER=null;}
+  if(ms>0){pollState();POLL_TIMER=setInterval(pollState,ms);}
+}
+setPollInterval(3000);
+
+if(location.protocol.startsWith('http')){
+  try{
+    var ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');
+    var pill=document.getElementById('ws-pill');
+    ws.onopen=function(){if(pill)pill.textContent='\u25cf WS LIVE';};
+    ws.onclose=function(){if(pill){pill.textContent='\u25cb WS OFFLINE';pill.style.color='#f59e0b';}};
+    ws.onmessage=function(e){
+      var d=JSON.parse(e.data);
+      var cf=((d.shield&&d.shield.confidence)||0)*100;
+      var nv=((d.shield&&d.shield.novelty)||0)*100;
+      var sevN=(d.event&&d.event.severity)||1;
+      var sev=sevN>=10?'crit':(sevN>=8?'high':(sevN>=5?'med':'info'));
+      var evId=(d.event&&d.event.id)||'';
+      var hid=evId.split('-')[1]||'';
+      ALL_PTS.push({id:evId,h:hid,s:sev,c:cf,n:nv,e:0});
+      if(ALL_PTS.length>60)ALL_PTS.shift();
+      var tb=document.getElementById('rows');
+      var tr=el('tr');tr.setAttribute('data-host',hid);tr.setAttribute('data-sev',sev);
+      var tdId=el('td');tdId.appendChild(el('code','id',evId));tr.appendChild(tdId);
+      var tdSev=el('td');tdSev.appendChild(el('span','badge '+sev,sev));tr.appendChild(tdSev);
+      var tdConf=el('td');var bw=el('div','bar-wrap');var bf=el('div','bar-fill '+sev);bf.style.width=Math.max(0,Math.min(100,cf)).toFixed(1)+'%';bw.appendChild(bf);tdConf.appendChild(bw);tdConf.appendChild(el('span','num',cf.toFixed(1)+'%'));tr.appendChild(tdConf);
+      tr.appendChild(el('td','num',((d.shield&&d.shield.novelty)||0).toFixed(2)));
+      var tdAct=el('td');tdAct.appendChild(el('span','act act-enf','LIVE'));tr.appendChild(tdAct);
+      var tdTags=el('td');
+      var tags=(d.threat&&d.threat.technique&&Array.isArray(d.threat.technique.id))?d.threat.technique.id:[];
+      if(!tags.length){tdTags.appendChild(el('span','chip muted','CLEAN'));}
+      else{tags.forEach(function(t){tdTags.appendChild(el('span','chip',t));tdTags.appendChild(document.createTextNode(' '));});}
+      tr.appendChild(tdTags);
+      tr.appendChild(el('td','sum',d.message||''));
+      tb.insertBefore(tr,tb.firstChild);
+      renderScope();
+    };
+  }catch(_e){}
+}
+})();
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dashboard_blocks_stored_xss_in_all_untrusted_fields() {
+        let xss = "</script><script>alert(1)</script><img src=x onerror=alert(2)>";
+        let fleet = vec![MetricsSnapshot {
+            host_id: "h1".to_string(),
+            hostname: xss.to_string(),
+            env_tag: xss.to_string(),
+            top_noisy_rules: vec![(xss.to_string(), 3)],
+            ..MetricsSnapshot::default()
+        }];
+        let bundle = EvidenceBundle {
+            incident_id: "SHLD-h1-1".to_string(),
+            model_version: "test".to_string(),
+            schema_version: "shield.event.v1".to_string(),
+            severity: Severity::Critical,
+            confidence: 0.99,
+            novelty: 0.5,
+            evidence_quality: 1.0,
+            priority: 0.9,
+            telemetry_gap: false,
+            graph_truncated: false,
+            mitre_tags: vec![xss.to_string()],
+            event_ids: vec![xss.to_string()],
+            artifact_offset: None,
+            summary: xss.to_string(),
+        };
+        let html = render_offline_dashboard_html_with_fleet(
+            "Dashboard",
+            &[(&bundle, PolicyAction::AlertOnly)],
+            "deadbeef",
+            &fleet,
+        );
+        assert!(!html.contains("<script>alert(1)"));
+        assert!(!html.contains("</script><script>alert"));
+        assert!(!html.contains("<img src=x"));
+        assert!(!html.contains("onclick="));
+        assert!(html.contains("&lt;img src=x"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+        assert!(html.contains("<script src=\"/app.js\" defer></script>"));
+    }
 
     #[test]
     fn test_observe_first_default_and_multi_siem_exports() {
@@ -1034,7 +1435,11 @@ mod tests {
         bin_high.mitre_tags = vec!["BS-CAP-002".to_string()];
         assert_eq!(strict.evaluate(&bin_high), PolicyAction::IsolateArtifact);
 
-        let html = render_offline_dashboard_html("SHIELD Offline", &[(&bundle, PolicyAction::AlertOnly)], "abcd1234");
+        let html = render_offline_dashboard_html(
+            "SHIELD Offline",
+            &[(&bundle, PolicyAction::AlertOnly)],
+            "abcd1234",
+        );
         assert!(html.contains("<!DOCTYPE html>"));
         assert!(html.contains("SHLD-2026-0001"));
         assert!(html.contains("abcd1234"));

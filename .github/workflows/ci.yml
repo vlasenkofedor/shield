@@ -1,0 +1,23 @@
+name: SHIELD-Prime CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (strict)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Workspace tests (clean clone)
+        run: cargo test --release --workspace --locked
+      - name: Docker image build
+        run: docker build -t shield-prime:ci .
