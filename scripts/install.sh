@@ -61,23 +61,31 @@ validate_agent_config_access() {
 
   [[ -d "$config_dir" && ! -L "$config_dir" ]] \
     || die "unsafe config directory: $config_dir must be a real directory (not a symlink); fix and re-run"
-  dir_meta="$(stat -c '%u %g %a' "$config_dir" 2>/dev/null)" \
+  dir_meta="$(stat -c '%u %g %04a' "$config_dir" 2>/dev/null)" \
     || die "cannot stat $config_dir; check directory permissions and re-run"
   read -r dir_uid dir_gid dir_mode <<< "$dir_meta"
   [[ "$dir_uid" == "0" && "$dir_gid" == "$agent_gid" ]] \
     || die "unsafe ownership on $config_dir (uid=$dir_uid gid=$dir_gid, expected root:shield-agent); fix with chown root:shield-agent $config_dir"
-  (( (8#$dir_mode & 0027) == 0 && (8#$dir_mode & 0050) == 0050 )) \
-    || die "unsafe or unreadable permissions on $config_dir (mode=$dir_mode, expected 0750 or 0550 so shield-agent can traverse without write access); fix with chmod 0750 $config_dir"
+  case "$dir_mode" in
+    0750|0550) ;;
+    *)
+      die "unsafe or unsupported permissions on $config_dir (mode=$dir_mode, allowed: 0750 or 0550 without special bits); fix with chmod 00750 $config_dir"
+      ;;
+  esac
 
   [[ -f "$env_file" && -r "$env_file" && ! -L "$env_file" ]] \
-    || die "cannot read agent config: $env_file is missing, unreadable, or a symlink; inspect config manually and re-run"
-  file_meta="$(stat -c '%u %g %a' "$env_file" 2>/dev/null)" \
+    || die "cannot read agent config: $env_file is missing, unreadable, or a symlink; restore or fix $env_file manually before upgrading"
+  file_meta="$(stat -c '%u %g %04a' "$env_file" 2>/dev/null)" \
     || die "cannot stat $env_file; check permissions and re-run"
   read -r file_uid file_gid file_mode <<< "$file_meta"
   [[ "$file_uid" == "0" && "$file_gid" == "$agent_gid" ]] \
     || die "unsafe ownership on $env_file (uid=$file_uid gid=$file_gid, expected root:shield-agent); fix with chown root:shield-agent $env_file"
-  (( (8#$file_mode & 0137) == 0 && (8#$file_mode & 0040) == 0040 )) \
-    || die "unsafe or unreadable permissions on $env_file (mode=$file_mode, expected 0640 or 0440 so shield-agent can read without write access); fix with chmod 0640 $env_file"
+  case "$file_mode" in
+    0640|0440) ;;
+    *)
+      die "unsafe or unsupported permissions on $env_file (mode=$file_mode, allowed: 0640 or 0440 without special bits); fix with chmod 00640 $env_file"
+      ;;
+  esac
 }
 
 read_legacy_ebpf_mode() {
@@ -289,9 +297,7 @@ elif [[ -e "$ebpf_unit_path" ]] || { [[ -f "$poll_unit_path" ]] && grep -Fq -- '
   elif [[ "$ebpf_act" -eq 1 ]]; then
     split_active_unit="$AGENT_EBPF_SERVICE_NAME"
   fi
-  if [[ -e "$AGENT_CONFIG_DIR/agent.env" || -L "$AGENT_CONFIG_DIR/agent.env" ]]; then
-    validate_agent_config_access "$AGENT_CONFIG_DIR" "$AGENT_CONFIG_DIR/agent.env"
-  fi
+  validate_agent_config_access "$AGENT_CONFIG_DIR" "$AGENT_CONFIG_DIR/agent.env"
 else
   install_mode="legacy-migrate"
   legacy_enabled_state="$(unit_enabled_state "$AGENT_SERVICE_NAME")"
@@ -361,7 +367,7 @@ install -o root -g root -m 0644 "$temporary_dir/$AGENT_EBPF_SERVICE_NAME" \
 install -o root -g shield-agent -m 0640 "$temporary_dir/$AGENT_ENV_EXAMPLE" \
   "$AGENT_CONFIG_DIR/agent.env.example"
 
-if [[ ! -f "$AGENT_CONFIG_DIR/agent.env" ]]; then
+if [[ "$install_mode" == "fresh" && ! -f "$AGENT_CONFIG_DIR/agent.env" ]]; then
   install -o root -g shield-agent -m 0640 "$temporary_dir/$AGENT_ENV_EXAMPLE" \
     "$AGENT_CONFIG_DIR/agent.env"
 fi
