@@ -7,6 +7,7 @@ readonly LIBEXEC_DIR="/usr/local/libexec"
 readonly HUB_DATA_DIR="/var/lib/shield/data"
 readonly HUB_SERVICE_NAME="shield-hub.service"
 readonly AGENT_SERVICE_NAME="shield-agent.service"
+readonly AGENT_EBPF_SERVICE_NAME="shield-agent-ebpf.service"
 readonly AGENT_ENV_EXAMPLE="shield-agent.env.example"
 readonly AGENT_START_SCRIPT="shield-agent-start"
 readonly AGENT_CONFIG_DIR="/etc/shield-agent"
@@ -24,10 +25,11 @@ Usage: install.sh [--role hub|agent] [--version latest|vX.Y.Z]
 Roles:
   hub    Installs shield-cli and starts shield-hub.service on 127.0.0.1:8787.
          Use a TLS reverse proxy for remote access.
-  agent  Installs shield-cli, shield-agent.service, helper script, and config
-         template under /etc/shield-agent/agent.env without starting the service.
-         Keys, signed bundles, and optional Hub enrollment must be configured
-         before enabling shield-agent.service.
+  agent  Installs shield-cli, shield-agent.service (polling-only),
+         shield-agent-ebpf.service (CO-RE eBPF), helper script, and shared
+         config template under /etc/shield-agent/agent.env without enabling or
+         starting either service. Keys, signed bundles, and optional Hub
+         enrollment must be configured before enabling one profile.
 USAGE
 }
 
@@ -166,7 +168,7 @@ if [[ "$role" == "hub" ]]; then
 fi
 
 # --role agent
-for asset in "$AGENT_SERVICE_NAME" "$AGENT_ENV_EXAMPLE" "$AGENT_START_SCRIPT"; do
+for asset in "$AGENT_SERVICE_NAME" "$AGENT_EBPF_SERVICE_NAME" "$AGENT_ENV_EXAMPLE" "$AGENT_START_SCRIPT"; do
   curl --fail --location --silent --show-error \
     "$release_url/$asset" --output "$temporary_dir/$asset" \
     || die "could not download $asset"
@@ -199,6 +201,8 @@ install -o root -g root -m 0755 "$temporary_dir/$AGENT_START_SCRIPT" \
   "$LIBEXEC_DIR/$AGENT_START_SCRIPT"
 install -o root -g root -m 0644 "$temporary_dir/$AGENT_SERVICE_NAME" \
   "/etc/systemd/system/$AGENT_SERVICE_NAME"
+install -o root -g root -m 0644 "$temporary_dir/$AGENT_EBPF_SERVICE_NAME" \
+  "/etc/systemd/system/$AGENT_EBPF_SERVICE_NAME"
 install -o root -g shield-agent -m 0640 "$temporary_dir/$AGENT_ENV_EXAMPLE" \
   "$AGENT_CONFIG_DIR/agent.env.example"
 
@@ -209,10 +213,12 @@ fi
 
 systemctl daemon-reload
 
-printf 'SHIELD-Prime Agent files installed; %s was NOT started automatically.\n' "$AGENT_SERVICE_NAME"
-printf 'Next steps before starting the agent:\n'
+printf 'SHIELD-Prime Agent files installed; neither %s nor %s was enabled or started.\n' \
+  "$AGENT_SERVICE_NAME" "$AGENT_EBPF_SERVICE_NAME"
+printf 'Next steps before starting one agent profile:\n'
 printf '  1. Place your Ed25519 public key in %s/keys/ (0640 root:shield-agent)\n' "$AGENT_CONFIG_DIR"
 printf '  2. Place your signed ByteScope (and optional rules) .shld bundle in %s/bundles/\n' "$AGENT_CONFIG_DIR"
 printf '  3. (Optional Hub shipping) Enroll as shield-agent into %s/node_keys (creates 0600 node.ed25519.seed)\n' "$AGENT_STATE_DIR"
-printf '  4. Review %s/agent.env, then run: sudo systemctl enable --now %s\n' "$AGENT_CONFIG_DIR" "$AGENT_SERVICE_NAME"
-printf '     SHIELD_EBPF=1 requires Linux 5.8+, kernel BTF, CAP_BPF, and CAP_PERFMON; set SHIELD_EBPF=0 for polling-only mode.\n'
+printf '  4. Review %s/agent.env, then enable ONE mutually exclusive profile:\n' "$AGENT_CONFIG_DIR"
+printf '     Polling-only (no Linux capabilities): sudo systemctl enable --now %s\n' "$AGENT_SERVICE_NAME"
+printf '     CO-RE eBPF (CAP_BPF, CAP_PERFMON, CAP_DAC_READ_SEARCH): sudo systemctl enable --now %s\n' "$AGENT_EBPF_SERVICE_NAME"

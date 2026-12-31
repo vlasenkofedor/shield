@@ -257,8 +257,10 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Explicit Trust Root (`--key` Required):** Production binaries contain **no** embedded default signing or verification keys. Always generate your own Ed25519 keypair via `shield-cli keygen` (`0600` seed) and pass `--key <pub.hex>` explicitly.
 - **Runtime & Deployment Scope Notes:**
   - `shield-hub.service` runs the long-lived Hub daemon via `shield-cli hub` (user `shield`, bound to `127.0.0.1:8787`).
-  - `shield-agent.service` runs the long-lived Linux live sensor through `/usr/local/libexec/shield-agent-start`. By default it enables the CO-RE eBPF loader for process exec, ptrace syscall, and IPv4 connect-attempt tracepoints, and keeps polling `/proc`, `/proc/net/tcp`, hot directories, and readable logs for snapshots and signals without eBPF equivalents.
-  - eBPF startup requires Linux 5.8+, readable kernel BTF at `/sys/kernel/btf/vmlinux`, ring-buffer and tracepoint support, and `CAP_BPF` + `CAP_PERFMON` (or root for a manual run). `SHIELD_EBPF=0` selects polling-only mode. Missing BTF or permissions with eBPF enabled is a visible startup error. The sensor provides telemetry and does not guarantee prevention.
+  - Two mutually exclusive systemd agent profiles share `/etc/shield-agent/agent.env` and `/usr/local/libexec/shield-agent-start` under user `shield-agent`:
+    - **`shield-agent.service`** (polling-only, `SHIELD_EBPF=0`, zero Linux capabilities) — least-privilege default for `/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable logs.
+    - **`shield-agent-ebpf.service`** (CO-RE eBPF, `SHIELD_EBPF=1`, `CAP_BPF` + `CAP_PERFMON` + `CAP_DAC_READ_SEARCH`) — opt-in profile that loads the embedded CO-RE object for `sched_process_exec`, `sys_enter_ptrace`, and `sys_enter_connect` tracepoints alongside polling.
+  - eBPF startup requires Linux 5.8+, readable kernel BTF at `/sys/kernel/btf/vmlinux`, ring-buffer and tracepoint support, and `CAP_BPF` + `CAP_PERFMON` + `CAP_DAC_READ_SEARCH` (or root for manual `ebpf-check`). Note that `CAP_DAC_READ_SEARCH` bypasses file read and directory search permission checks system-wide, not just for `tracefs`. Missing BTF or capabilities with eBPF enabled is a visible startup error without silent fallback. The sensor provides telemetry and does not guarantee prevention.
   - Agent ingest authentication uses `Ed25519` + `timestamp` + anti-replay `nonce` with verified `X-Shield-Node-Id` body binding; `PQ-WOTS+` public roots are pinned at enrollment as an experimental primitive (not full NIST FIPS 205 SLH-DSA).
   - SIMD NEON intrinsics accelerate `aarch64` builds (`Apple M4 Max` microbenchmark table above); `x86_64` builds use portable scalar loops (see the Linux `x86_64` verification table above).
 
@@ -441,7 +443,7 @@ Then run Steps 4 and 5 identically via `ssh -J ops@bastion.corp.local ops@10.20.
 - **Requirements:** `root` / `sudo`, `systemd`, `curl`.
 - **Scope:** `scripts/install.sh` supports two separate roles:
   - `--role hub` installs and starts **`shield-hub.service`** (`shield-cli hub`, user `shield`, loopback `127.0.0.1:8787`, dashboard & ingest collector).
-  - `--role agent` installs **`shield-agent.service`** (`shield-cli watch --live-linux --ebpf --cycles 0` by default, user `shield-agent`), its wrapper `/usr/local/libexec/shield-agent-start`, and the config template `/etc/shield-agent/agent.env` **without enabling or starting the service**. Keys, signed bundles, and optional Hub enrollment must be provisioned before starting the agent.
+  - `--role agent` installs both mutually exclusive agent units — **`shield-agent.service`** (polling-only, zero capabilities) and **`shield-agent-ebpf.service`** (CO-RE eBPF, `CAP_BPF` + `CAP_PERFMON` + `CAP_DAC_READ_SEARCH`) — plus `/usr/local/libexec/shield-agent-start` and `/etc/shield-agent/agent.env` **without enabling or starting either service**. Keys, signed bundles, and optional Hub enrollment must be provisioned before enabling one profile.
 
 **Install the latest release:**
 ```bash
@@ -476,15 +478,21 @@ curl -fsSI http://127.0.0.1:8787/login
   gh attestation verify /usr/local/bin/shield-cli -R vlasenkofedor/shield
   ```
 
-### Install and Configure the Linux Live Sensor Agent (`shield-agent.service`)
+### Install and Configure the Linux Live Sensor Agent (`shield-agent.service` / `shield-agent-ebpf.service`)
 
-`shield-hub.service` and `shield-agent.service` are separate systemd units with separate system users (`shield` vs `shield-agent`) and separate directories (`/var/lib/shield` vs `/etc/shield-agent` + `/var/lib/shield-agent`). Running the installer with `--role agent` **is not sufficient by itself** to start monitoring: it installs the binary, unit, wrapper, and config template, and leaves `shield-agent.service` disabled until you provide your public key, signed bundles, and optional Hub enrollment.
+`shield-hub.service` and the agent units are separate systemd services with separate system users (`shield` vs `shield-agent`) and separate directories (`/var/lib/shield` vs `/etc/shield-agent` + `/var/lib/shield-agent`). Running the installer with `--role agent` **is not sufficient by itself** to start monitoring: it installs the binary, both mutually exclusive agent units, the wrapper, and the shared config template, and leaves both units disabled until you provide your public key, signed bundles, and optional Hub enrollment.
 
-**Step 1 — Install the agent files (does not start the service):**
+**Choose one mutually exclusive profile:**
+- **`shield-agent.service` (Polling-only — least-privilege default):** sets `SHIELD_EBPF=0` and grants **zero Linux capabilities** (`CapabilityBoundingSet=`). Use this profile whenever eBPF is not needed or kernel BTF/capabilities are unavailable.
+- **`shield-agent-ebpf.service` (CO-RE eBPF — explicit opt-in):** sets `SHIELD_EBPF=1` and grants `CAP_BPF`, `CAP_PERFMON`, and `CAP_DAC_READ_SEARCH` with `LimitMEMLOCK=16777216`.
+
+> **Important:** Setting `SHIELD_EBPF=0` alone disables BPF loading, but does **not** remove capabilities from a systemd unit; both units enforce their own mode via systemd `Environment=` (not `/etc/shield-agent/agent.env`). To run polling-only with zero capabilities, always use `shield-agent.service`.
+
+**Step 1 — Install the agent files (does not enable or start either unit):**
 ```bash
 (tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role agent)
 ```
-*(Available in releases published with `shield-agent.service`, `shield-agent.env.example`, and `shield-agent-start`; pin a release tag with `--version vX.Y.Z` once published.)*
+*(Available in releases published with `shield-agent.service`, `shield-agent-ebpf.service`, `shield-agent.env.example`, and `shield-agent-start`; pin a release tag with `--version vX.Y.Z` once published.)*
 
 **Step 2 — Provision public key and signed bundles (kept separate from secrets):**
 ```bash
@@ -495,7 +503,7 @@ sudo install -o root -g shield-agent -m 0640 ./unified_rules.shld /etc/shield-ag
 ```
 
 **Step 3 — (Optional) Enroll with a Hub before enabling shipping:**
-Do **not** store invite tokens or bootstrap secrets in `/etc/shield-agent/agent.env` or the systemd unit. Run `enroll` once as `shield-agent` (for example through an SSH reverse tunnel to `127.0.0.1:18787`), which writes `node.ed25519.seed` with `0600` permissions inside `/var/lib/shield-agent/node_keys`:
+Do **not** store invite tokens or bootstrap secrets in `/etc/shield-agent/agent.env` or the systemd units. Run `enroll` once as `shield-agent` (for example through an SSH reverse tunnel to `127.0.0.1:18787`), which writes `node.ed25519.seed` with `0600` permissions inside `/var/lib/shield-agent/node_keys`:
 ```bash
 sudo -u shield-agent /usr/local/bin/shield-cli enroll \
   --hub 127.0.0.1:18787 \
@@ -504,32 +512,43 @@ sudo -u shield-agent /usr/local/bin/shield-cli enroll \
   /var/lib/shield-agent/node_keys
 ```
 
-**Step 4 — Review `/etc/shield-agent/agent.env` and start the service:**
-Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). `SHIELD_EBPF=1` is the default; set it to `0` for polling-only operation. By default, `--strict` and quarantine are **disabled**. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
+**Step 4 — Review `/etc/shield-agent/agent.env` and enable ONE profile:**
+Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). By default, `--strict` and quarantine are **disabled**. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
 
-Before enabling the service, check that the kernel can load and receive eBPF events:
-```bash
-sudo /usr/local/bin/shield-cli ebpf-check
-```
-The check attaches the three tracepoints, starts `/bin/true`, makes one IPv4 connect attempt to `127.0.0.1:9`, and requires the exec and connect events to arrive. It does not need a model bundle and detaches the probes on exit.
+- **Start Polling-only profile (zero capabilities):**
+  ```bash
+  sudo systemctl enable --now shield-agent.service
+  ```
+- **Or verify kernel eBPF support first, then start the CO-RE eBPF profile:**
+  ```bash
+  sudo /usr/local/bin/shield-cli ebpf-check
+  sudo systemctl enable --now shield-agent-ebpf.service
+  ```
+  `ebpf-check` attaches the three tracepoints, starts `/bin/true`, makes one IPv4 connect attempt to `127.0.0.1:9`, and requires the exec and connect events to arrive. It does not need a model bundle and detaches the probes on exit.
 
+**Switching between profiles (mutually exclusive via `Conflicts=`):**
 ```bash
+# Switch from polling-only to CO-RE eBPF:
+sudo systemctl disable --now shield-agent.service
+sudo systemctl enable --now shield-agent-ebpf.service
+
+# Switch from CO-RE eBPF back to polling-only (drops all Linux capabilities):
+sudo systemctl disable --now shield-agent-ebpf.service
 sudo systemctl enable --now shield-agent.service
 ```
 
-**Inspect and manage `shield-agent.service`:**
+**Inspect and manage the active agent profile:**
 ```bash
-sudo systemctl status shield-agent.service
-sudo systemctl restart shield-agent.service
-sudo journalctl -u shield-agent.service -f
+sudo systemctl status shield-agent.service       # or shield-agent-ebpf.service
+sudo systemctl restart shield-agent.service      # or shield-agent-ebpf.service
+sudo journalctl -u shield-agent.service -f       # or -u shield-agent-ebpf.service -f
 ```
 
 **Operational scope and privilege notes:**
-- With `SHIELD_EBPF=1`, the agent loads an embedded CO-RE object, attaches `sched_process_exec`, `sys_enter_ptrace`, and `sys_enter_connect`, and drains a bounded ring buffer on a reader thread. Ring-buffer and userspace queue drops become explicit telemetry-gap incidents. The connect probe records IPv4 syscall attempts and destination metadata; it does not inspect packet payloads or report the connect result.
-- Polling remains active for process/socket snapshots, `/tmp` and `/dev/shm` file changes, and readable logs. Set `SHIELD_EBPF=0` for polling-only mode when the kernel has no BTF, tracepoints, or required capabilities.
-- The unit runs as the unprivileged `shield-agent` user with only `CAP_BPF` and `CAP_PERFMON` in its capability set, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `UMask=0077`, and `ReadWritePaths=/var/lib/shield-agent/out` (deliberately omitting `PrivateTmp=yes` and `ProtectProc=invisible` so `/proc`, `/tmp`, and `/dev/shm` remain observable). It sets a 16 MiB `LimitMEMLOCK` for the ring buffer.
-- Because `shield-agent` is unprivileged, Linux restricts reading `/proc/<pid>/exe` of other users' processes and reading `/var/log/audit/audit.log`; to allow reading `/var/log/auth.log` on Debian/Ubuntu, add the service user to the `adm` group (`sudo usermod -aG adm shield-agent && sudo systemctl restart shield-agent.service`).
-- With `SHIELD_EBPF=1`, this systemd unit enables the eBPF loader. This does not guarantee prevention of all attacks, or provide regulatory/FIPS certification.
+- **`shield-agent-ebpf.service`** loads an embedded CO-RE object, attaches `sched_process_exec`, `sys_enter_ptrace`, and `sys_enter_connect`, and drains a bounded ring buffer on a reader thread while polling remains active for process/socket snapshots, `/tmp` and `/dev/shm` file changes, and readable logs. Ring-buffer and userspace queue drops become explicit telemetry-gap incidents. The connect probe records IPv4 syscall attempts and destination metadata; it does not inspect packet payloads or report the connect result.
+- **Exact eBPF profile capabilities:** `shield-agent-ebpf.service` runs as user `shield-agent` with `CAP_BPF`, `CAP_PERFMON`, and `CAP_DAC_READ_SEARCH`, plus `LimitMEMLOCK=16777216`. Be aware that **`CAP_DAC_READ_SEARCH` bypasses file read and directory search permission checks across the filesystem, not only for `tracefs`** (it is required so the unprivileged user can read root-only `/sys/kernel/tracing` tracepoint IDs without modifying global `tracefs` permissions).
+- **`shield-agent.service` (polling-only)** runs as user `shield-agent` with **zero Linux capabilities** (`CapabilityBoundingSet=`), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectControlGroups=yes`, `LockPersonality=yes`, `MemoryDenyWriteExecute=yes`, `UMask=0077`, and `ReadWritePaths=/var/lib/shield-agent/out` (omitting `PrivateTmp=yes` and `ProtectProc=invisible` so `/proc`, `/tmp`, and `/dev/shm` remain observable). To allow reading `/var/log/auth.log` in polling-only mode on Debian/Ubuntu, add `shield-agent` to the `adm` group (`sudo usermod -aG adm shield-agent && sudo systemctl restart shield-agent.service`).
+- Neither unit guarantees prevention of all attacks or provides regulatory/FIPS certification.
 
 ### Build & Run from Source
 

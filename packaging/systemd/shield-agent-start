@@ -9,6 +9,24 @@ fail_config() {
   exit "$EX_CONFIG"
 }
 
+unit_ebpf=""
+while (($#)); do
+  case "$1" in
+    --mode)
+      (($# >= 2)) || fail_config "--mode requires polling or ebpf"
+      case "$2" in
+        polling) unit_ebpf="0" ;;
+        ebpf) unit_ebpf="1" ;;
+        *) fail_config "invalid --mode: $2 (expected polling or ebpf)" ;;
+      esac
+      shift 2
+      ;;
+    *)
+      fail_config "unknown argument: $1"
+      ;;
+  esac
+done
+
 [[ -r "$CONFIG" && -f "$CONFIG" && ! -L "$CONFIG" ]] || fail_config "missing or unsafe $CONFIG"
 # The installer makes this file root-owned and group-readable by shield-agent.
 # shellcheck disable=SC1090
@@ -26,7 +44,11 @@ readonly watch_dir="${SHIELD_WATCH_DIR:-/var/lib/shield-agent/watch}"
 readonly out_dir="${SHIELD_OUT_DIR:-/var/lib/shield-agent/out}"
 readonly tag="${SHIELD_TAG:-linux-agent}"
 readonly interval_ms="${SHIELD_INTERVAL_MS:-1000}"
-readonly ebpf="${SHIELD_EBPF:-1}"
+if [[ -n "$unit_ebpf" ]]; then
+  readonly ebpf="$unit_ebpf"
+else
+  readonly ebpf="${SHIELD_EBPF:-0}"
+fi
 
 require_readable_file "public key" "$public_key"
 require_readable_file "signed ByteScope bundle" "$bundle"

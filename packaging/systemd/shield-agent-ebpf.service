@@ -1,0 +1,38 @@
+[Unit]
+Description=SHIELD-Prime Linux Sensor Agent (CO-RE eBPF)
+Wants=network-online.target
+After=network-online.target
+Conflicts=shield-agent.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=shield-agent
+Group=shield-agent
+EnvironmentFile=/etc/shield-agent/agent.env
+Environment=SHIELD_EBPF=1
+ExecStart=/usr/local/libexec/shield-agent-start --mode ebpf
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+# CAP_DAC_READ_SEARCH bypasses file read and directory search permission checks
+# system-wide (not restricted to tracefs) so the unprivileged agent can read
+# root-only /sys/kernel/tracing event IDs. Use shield-agent.service for
+# polling-only operation with zero Linux capabilities.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
+LimitMEMLOCK=16777216
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+ReadWritePaths=/var/lib/shield-agent/out
+
+[Install]
+WantedBy=multi-user.target

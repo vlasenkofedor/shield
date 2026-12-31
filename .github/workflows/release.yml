@@ -73,6 +73,7 @@ jobs:
           install -m 0755 scripts/install.sh release-assets/install.sh
           install -m 0644 packaging/systemd/shield-hub.service release-assets/shield-hub.service
           install -m 0644 packaging/systemd/shield-agent.service release-assets/shield-agent.service
+          install -m 0644 packaging/systemd/shield-agent-ebpf.service release-assets/shield-agent-ebpf.service
           install -m 0644 packaging/systemd/shield-agent.env.example release-assets/shield-agent.env.example
           install -m 0755 packaging/systemd/shield-agent-start release-assets/shield-agent-start
           cd release-assets
@@ -81,6 +82,7 @@ jobs:
             install.sh \
             shield-hub.service \
             shield-agent.service \
+            shield-agent-ebpf.service \
             shield-agent.env.example \
             shield-agent-start > SHA256SUMS
       - name: Attest release assets
@@ -92,6 +94,7 @@ jobs:
             release-assets/install.sh
             release-assets/shield-hub.service
             release-assets/shield-agent.service
+            release-assets/shield-agent-ebpf.service
             release-assets/shield-agent.env.example
             release-assets/shield-agent-start
             release-assets/SHA256SUMS
