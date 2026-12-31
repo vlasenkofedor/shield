@@ -16,15 +16,15 @@
 
 ## 📋 Executive Technical Overview
 
-**SHIELD-Prime** is a self-contained, deterministic, CPU-first cybersecurity engine written in pure Rust (`0` external crate dependencies). It is engineered for **high-assurance, air-gapped, and resource-constrained environments** where cloud-dependent EDR/XDR agents, heavyweight JVM/Elastic stacks, or unverified third-party dependency trees are unacceptable.
+**SHIELD-Prime** is a self-contained, deterministic, CPU-first cybersecurity engine written in pure Rust (`0` external crate dependencies, `Rust 1.88+`). It is engineered for **high-assurance, air-gapped, and resource-constrained environments** where cloud-dependent EDR/XDR agents, heavyweight JVM/Elastic stacks, or unverified third-party dependency trees are unacceptable.
 
-Instead of deploying fragmented tools for network intrusion detection, host telemetry, log correlation, and binary malware triage, **SHIELD-Prime** unifies **Network + Host + Binary + Neural Novelty** inside a single static binary (`shield-cli`), paired with an offline **Quasar + TypeScript + Chart.js** SOC dashboard over a local `127.0.0.1` RFC 6455 WebSocket stream.
+Instead of deploying fragmented tools for network intrusion detection, host telemetry, log correlation, and binary malware triage, **SHIELD-Prime** unifies **Network + Host + Binary + Neural Novelty** inside a single self-contained binary (`shield-cli`), paired with an offline SOC dashboard over a local `127.0.0.1` RFC 6455 WebSocket stream (plus a companion **Quasar + TypeScript + Chart.js** UI in `ui/`).
 
 ```mermaid
 flowchart LR
   subgraph Inputs["📡 Telemetry & Artifacts"]
     NET["pcap / Zeek TSV / JSONL"]
-    HOST["Linux eBPF CO-RE / auditd / /proc"]
+    HOST["Linux auditd / /proc / /proc/net/tcp (CO-RE eBPF source included)"]
     BIN["ELF / PE / Mach-O Binaries"]
   end
 
@@ -64,19 +64,19 @@ flowchart LR
 - **Where to deploy:** Core payment switches, SWIFT / ISO-20022 gateways, HSM/PKI signing enclaves, card-processing backbones, and isolated clearing networks.
 - **Technical fit:**
   - **Zero supply-chain bloat:** `0` external Rust crates eliminates third-party transitive vulnerability exposure.
-  - **Offline cryptographic integrity:** All models and rule packs are distributed as `.shld v3` bundles signed with **RFC 8032 `Ed25519`** + **FIPS 180-4 `SHA-256`**, verified using an offline 32-byte public key with atomic A/B rollback (`SlotRegistry`).
+  - **Offline cryptographic integrity:** All models and rule packs are distributed as `.shld v3` bundles signed with **RFC 8032 `Ed25519`** + **FIPS 180-4 `SHA-256`**, verified using an explicit offline 32-byte public key (`--key <pub.hex>`) with atomic A/B rollback (`SlotRegistry`).
   - **Compliance & Forensics:** Every alert is appended to a tamper-evident **SHA-256 hash-chained ledger** (`incidents.chain.jsonl`) and exported in **CEF Syslog** (ArcSight/QRadar) and **ECS 8.11** (Elastic/Wazuh).
 
 ### 🏛️ 2. Government, Defense & Sovereign Infrastructure
 - **Where to deploy:** Classified air-gapped networks, diplomatic/state registries, sovereign cloud nodes, and zero-trust jump hosts.
 - **Technical fit:**
-  - **100% Air-Gapped Operation:** No external DNS, no cloud telemetry, no CDN assets in the local SOC UI.
+  - **100% Air-Gapped Operation:** No external DNS, no cloud telemetry, and no CDN assets in the local SOC UI.
   - **Fail-Safe Guardrail (`C-05`):** Autonomous enforcement (`StrictOffline`) automatically degrades to `AlertOnly` if `telemetry_gap == true` or `evidence_quality < 0.70`, preventing blind self-DoS on critical state systems.
 
 ### 🏭 3. Critical Infrastructure, Energy & OT/ICS Edge
 - **Where to deploy:** Substation gateways, industrial Linux appliances, SCADA data diodes, and remote telemetry concentrators.
 - **Technical fit:**
-  - **Ultra-low footprint:** `Tier-0` rules execute in **`5.3 ns/event`**, `Benign Novelty AE` in **`1.41 µs/event`**, and `UState Goose-µCell v3 INT8` occupies just **`138.8 KiB`**.
+  - **Ultra-low footprint:** `Tier-0` rules execute in **`5.3 ns/event`**, `Benign Novelty AE` in **`1.41 µs/event`**, and `UState Goose-µCell v3 INT8` occupies **`138.8 KiB`**.
   - **Bounded Memory Ring:** `BoundedTelemetryRing` prevents OOM under telemetry bursts while explicitly flagging `telemetry_gap` and `clock_skew_detected`.
 
 ### ⚙️ 4. DevSecOps & CI/CD Software Supply Chain
@@ -98,12 +98,13 @@ flowchart LR
 | **⚡ Core Routing & State** | `shield-core` | `256B` SoA Entity Passport (`Score-Before-Update`), `Slow State` quarantine, `EsdrRouter`, L3 `XorSieve` (`Xor8`) |
 | **📜 Multi-Syntax Rules** | `shield-rules` | Built-in `Tier0RuleEngine` + `SHRL v2` compiler: **YARA** (`wide`, `nocase`, `??` wildcards, `/regex/i`), **Suricata** (`content`, `|hex|`, `nocase`, `pcre`), **Sigma** (`|re`, `|startswith`, `|endswith`, `|contains`) |
 | **📡 Stream Ingest** | `shield-ingest` | Zero-dep `libpcap`, `Zeek TSV`, and `JSONL` flow parsers mapped to `UState` feature vectors |
-| **🐧 Linux Sensors** | `shield-sensors-linux` | `BoundedTelemetryRing`, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET` decoder, CO-RE eBPF probe (`shield_probe.bpf.c`) |
-| **🧠 Neural Core** | `shield-ustate` | `Goose-µCell v3` (`138.8 KiB`), `Goose Core v5` (`1.34 MiB`, NEON `INT8`), `Benign Novelty AE` |
-| **🔬 Binary Inspector** | `shield-bytescope` | `ELF32/64`, `PE32+`, `Mach-O64/Fat` parser, `NEON INT8` classifier, `localize_hotspots` sliding-window scanner |
+| **🐧 Linux Sensors** | `shield-sensors-linux` | `BoundedTelemetryRing`, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET` decoder, companion CO-RE eBPF C source (`ebpf/shield_probe.bpf.c`) |
+| **🧠 Neural Core** | `shield-ustate` | `Goose-µCell v3` (`138.8 KiB`), `Goose Core v5` (`1.34 MiB`, `INT8`), `Benign Novelty AE` |
+| **🔬 Binary Inspector** | `shield-bytescope` | `ELF32/64`, `PE32+`, `Mach-O64/Fat` parser, `INT8` classifier, `localize_hotspots` sliding-window scanner |
 | **🔐 Crypto & Bundles** | `shield-bundle` | FIPS 180-4 `SHA-256`/`SHA-512`, RFC 8032 `Ed25519` (`Bundle<Unverified> -> Bundle<Verified>`), atomic `SlotRegistry` A/B rollback |
+| **🔑 Zero-Trust Auth & Fleet** | `shield-auth` | CSPRNG first-run bootstrap (`bootstrap.secret`), salted `PBKDF2-HMAC-SHA256` (600k iterations), RBAC, CSRF, anti-replay `Ed25519` ingest + experimental `PQ-WOTS+` root pinning, transactional `auth_state.v1` persistence & hash-chained admin audit |
 | **⚖️ Policy & Exports** | `shield-policy` | `ObserveOnly` & `StrictOffline` modes (`C-05` invariant), `SARIF 2.1.0`, `CEF Syslog`, `ECS 8.11`, offline HTML dashboard |
-| **🖥️ CLI & WebSocket UI** | `shield-cli`, `ui/` | Local RFC 6455 WebSocket + HTTP server (`127.0.0.1`), `watch` daemon, `doctor`, `keygen`, Quasar + TypeScript + Chart.js UI |
+| **🖥️ CLI & WebSocket UI** | `shield-cli`, `ui/` | Local RFC 6455 WebSocket + HTTP server (`127.0.0.1`), `hub`, `enroll`, `watch`, `triage`, `doctor`, `keygen`, Quasar + TypeScript + Chart.js UI |
 
 ---
 
@@ -119,9 +120,9 @@ Every event, network flow, or binary artifact passes through a deterministic, fa
 2. **📦 Stage 1 — L3 `Xor8` Sieve & `256B` Entity Passport (`Score-Before-Update`):**
    - Known-clean chunks/flows are skipped at memory bandwidth (`~1.92B ops/s`).
    - Each process or flow updates its `256B` SoA state only *after* scoring; anomaly storms are damped by `EsdrRouter` and `Slow State` quarantine.
-3. **🧠 Stage 2 & 3 — `NEON INT8` Neural Scoring & Hotspot Localization:**
+3. **🧠 Stage 2 & 3 — `INT8` Neural Scoring & Hotspot Localization:**
    - `UState` (`Goose-µCell v3/v5` + `Benign Novelty AE`) catches zero-day behavioral drift and encrypted C2 without signatures.
-   - `ByteScope` scores binary feature vectors (`14.73 µs/binary`) and runs `localize_hotspots` (512-byte sliding window) to pinpoint exact byte offsets (`artifact_offset`) of packed or shellcode-like blocks.
+   - `ByteScope` scores binary feature vectors (`14.73 µs/binary` on ARM64 NEON) and runs `localize_hotspots` (512-byte sliding window) to pinpoint exact byte offsets (`artifact_offset`) of packed or shellcode-like blocks.
 
 ### 2. Policy Evaluation & `C-05` Safety Guardrail
 `PolicyEngine` evaluates the resulting `EvidenceBundle` (`severity`, `confidence`, `novelty`, `evidence_quality`, `telemetry_gap`):
@@ -148,20 +149,20 @@ When triggered, `shield-cli` simultaneously emits:
      Stage 2 Neural:  score=0.9340 (severity=Critical, action=IsolateArtifact)
      Stage 3 Hotspot: offset=0x1000 len=512 entropy=7.89 reason=high-entropy packed/encrypted block
    ```
-2. **📡 ECS 8.11 JSON (streamed live over `ws://127.0.0.1:8787/ws` to the Quasar/Chart.js SOC UI and saved via `--ecs`):**
+2. **📡 ECS 8.11 JSON (streamed live over `ws://127.0.0.1:8787/ws` to the SOC UI and saved via `--ecs`):**
    ```json
    {"ecs":{"version":"8.11"},"event":{"kind":"alert","module":"shield_prime","id":"SHLD-WATCH-1","severity":10,"risk_score":93.40},"message":"Watch scan 01_reverse_shell.log (Unknown, 45B, yara/sigma/suricata=1, caps=0)","shield":{"model":"bytescope_elf_native_int8_v1","schema":"shield.event.v1","confidence":0.9200,"novelty":0.0000,"evidence_quality":1.0000,"telemetry_gap":false,"graph_truncated":false},"threat":{"technique":{"id":["T1059.004"]}}}
    ```
 3. **🔗 SHA-256 Hash-Chained Audit Ledger (`incidents.chain.jsonl`):**
    Every incident links `SHA-256(prev_chain_hash || ecs_json)` so offline tampering with historical alerts is immediately detectable.
 4. **📑 SARIF 2.1.0 & CEF Syslog:**
-   Standard `SARIF 2.1.0` reports for CI/CD gates (`scan` / `scan-dir`) and `CEF:0|SHIELD|SHIELD-Prime|...` lines for ArcSight/QRadar/Wazuh ingestion.
+   Standard `SARIF 2.1.0` reports for CI/CD gates (`scan` / `scan-dir` / `triage`) and `CEF:0|SHIELD|SHIELD-Prime|...` lines for ArcSight/QRadar/Wazuh ingestion.
 
 ---
 
 ## 📊 Measured Performance Benchmarks
 
-All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` NEON, `--release`, `0` external Rust dependencies):
+All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` with SIMD NEON intrinsics, `--release`, `0` external Rust dependencies). On `x86_64`, the engine executes portable scalar loops (see the Linux `x86_64` verification table below).
 
 | Engine / Stage | Footprint | Latency / Event | Throughput (1 Core) | Numerical Parity (`PyTorch <-> Rust`) |
 | :--- | :---: | :---: | :---: | :--- |
@@ -186,7 +187,7 @@ All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` 
 1. **Standardized, Constant-Time Mathematics (Not Custom Algorithms):**
    - `shield-bundle` implements **FIPS 180-4 `SHA-256` / `SHA-512`** and **RFC 8032 `Ed25519`** using TweetNaCl's proven constant-time `gf = [i64; 16]` field arithmetic (`crates/shield-bundle/src/ed25519.rs`).
    - Verified against official **FIPS 180-4** KATs (empty, `"abc"`, 448-bit multi-block), **RFC 8032 Section 7.1 Test Vectors 1, 2, and 3**, and exhaustive **64-byte single-bit flip rejection** across the entire signature.
-   - Only **public-key verification** (`32-byte` root key) runs on edge/air-gapped hosts; private signing seeds stay offline.
+   - Only **public-key verification** (`32-byte` root key passed via `--key`) runs on edge/air-gapped hosts; private signing seeds stay offline.
 2. **Swappable Crypto Boundary for FIPS 140-3 / National Standards:**
    - All cryptographic operations are isolated behind `shield-bundle` (`verify_bundle`, `pack_bundle`, `SlotRegistry`). Regulated banking or defense deployments requiring a certified hardware/FIPS provider (`aws-lc-rs`, `ring`, or PKCS#11 HSM) can swap the backend in `shield-bundle` without modifying any detection, ingestion, or policy crate.
 3. **Memory-Safe Untrusted Input Parsers:**
@@ -194,10 +195,10 @@ All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` 
 
 ---
 
-## 🧪 Test Suite, 10k Fuzzing & Real Linux Server Verification
+## 🧪 Test Suite, 10k Fuzzing & Linux Verification
 
-### Workspace Test & Deterministic Fuzzing Matrix (`29 / 29 PASS`)
-Every crate is verified with `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features --locked -- -D warnings` (`0` warnings), and `cargo test --release --workspace --locked` (`34 passed, 0 failed`):
+### Workspace Test & Deterministic Fuzzing Matrix (`35 / 35 PASS`)
+Every crate is verified in CI (`Debian 12`, `Debian 13`, `Ubuntu 24.04`) with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo doc --workspace --no-deps --locked`, and `cargo test --release --workspace --locked` (**`35 passed, 0 failed`**):
 
 | Suite | Tests | Scope & Adversarial Coverage |
 | :--- | :---: | :--- |
@@ -206,18 +207,21 @@ Every crate is verified with `cargo fmt --all -- --check`, `cargo clippy --all-t
 | **`shield-rules`** | `6` | Tier-0 net/host rules, `YARA`/`Sigma`/`Suricata` `SHRL v2` roundtrip (`wide`, `nocase`, `??`, `pcre`, regex), **`2,000`** mutated rule/SHRL fuzz inputs |
 | **`shield-ingest`** | `2` | `pcap`/`Zeek`/`JSONL` parsing + feature mapping, **`2,000`** mutated stream fuzz inputs |
 | **`shield-sensors-linux`** | `3` | `BoundedTelemetryRing` overflow & clock skew, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET`, **`2,000`** mutated sensor fuzz inputs |
-| **`shield-core` / `ustate` / `policy` / `auth` / `cli`** | `13` | `256B` SoA passports, `ESDR`, `Goose v3/v5` & `Novelty AE` parity, `StrictOffline` C-05 guardrails, `PBKDF2-600k` + `Ed25519 + PQ-WOTS+` hybrid, RBAC, RFC 6455 WS & secured Hub E2E |
+| **`shield-core` / `ustate` / `policy` / `auth` / `cli`** | `16` | `256B` SoA passports (`3`), `Goose v3/v5` & `Novelty AE` parity (`3`), `StrictOffline` C-05 guardrails (`2`), `PBKDF2-600k` + `O_NOFOLLOW` + transactional rollback (`3`), CLI unit + HTTP persistence & secured Hub E2E (`5`) |
 
-### Real Linux Server Verification (`Ubuntu 7.0.0-29-generic x86_64`, 40 Cores)
-Verified live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` present):
+### Bare-Metal Linux Server Verification (`Ubuntu x86_64`, 40 Cores)
+Measured live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` present):
 
-| Command / Workload | Measured Result on Real Linux (`x86_64`) |
+| Command / Workload | Measured Result on Bare-Metal Linux (`x86_64`) |
 | :--- | :--- |
-| `cargo test --release --workspace` | **`29 / 29 PASS`** *(including FIPS 180-4 / RFC 8032 KATs & 10,000 fuzz inputs)* |
-| `shield-cli doctor release/` | `OS: linux / x86_64`, **`6 / 6` Ed25519 `.shld v3` verified**, `Linux CO-RE BTF: true`, `/proc/stat: true` |
+| `shield-cli doctor --key <pub.hex> release/` | `OS: linux / x86_64`, **`6 / 6` Ed25519 `.shld v3` verified**, `Linux CO-RE BTF: true`, `/proc/stat: true` |
 | `shield-cli monitor` *(live OS processes)* | **`544` active Linux processes** scanned in **`74.71 ms`** (`137.3 µs/proc`), `0` false Tier-0 hits |
-| `shield-cli scan-dir /usr/bin` *(real ELF64 corpus)* | **`709` system ELF binaries (`578.4 MB`)** scanned in **`26.93 s`** (1 core), **`0` false High/Critical alerts** (`max_score = 0.3616`) |
+| `shield-cli scan-dir --key <pub.hex> /usr/bin` *(real ELF64 corpus)* | **`709` system ELF binaries (`578.4 MB`)** scanned in **`26.93 s`** (1 core), **`0` false High/Critical alerts** (`max_score = 0.3616`) |
 | `shield-cli bench-vs` | Network **`5/5`** (vs sig `2/5`), Host **`6/6`**, Binary **`2/2`**, Tier-0 **`14.5 ns/event`** (`68.88M ev/s/core`) |
+
+### Release & Distribution Verification (`v0.1.1`)
+- **Native Linux Builds:** GitHub Actions builds and publishes glibc binaries for `linux-amd64-gnu` (`x86_64`) and `linux-arm64-gnu` (`aarch64`) with `SHA256SUMS` and GitHub **SLSA v1** build provenance attestations (`actions/attest@v4`).
+- **End-to-End `systemd` Install:** Verified end-to-end on disposable `Ubuntu 24.04` environments for both `x86_64` and `aarch64` (`shield-hub.service` active under `shield:shield`, bound to `127.0.0.1:8787`, `HTTP 200 /login`, `0700` data directory, `0600` `bootstrap.secret` and `auth_state.v1`).
 
 ---
 
@@ -229,6 +233,7 @@ Verified live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` pr
 Starts a local loopback HTTP + WebSocket dashboard (`127.0.0.1:8787`), Prometheus exporter (`/metrics`), JSON report (`/api/state`), and bounded `SHA-256` hash-chained logs (`< 11 MiB` total disk usage via automatic ring rotation):
 ```bash
 ./target/release/shield-cli watch \
+  --key ./prod.pub \
   --tag swift-sandbox \
   --ws 127.0.0.1:8787 \
   --cycles 0 \
@@ -243,7 +248,7 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Enforcement result** (`AlertOnly` or `QUARANTINED -> /quarantine/...`)
 
 #### Multi-Host Zero-Trust Hub (`hub` + `enroll`) & Persistent First-Run Bootstrap
-- **No Hardcoded Default Password:** On first launch against a new `<out_dir>`, `hub` or `watch --auth` generates a cryptographically random 20-character one-time password for `admin` from `/dev/urandom`, writes it with `0600` permissions to `<out_dir>/bootstrap.secret`, and persists salted `PBKDF2-HMAC-SHA256` password hashes, enrolled/revoked nodes, and the audit chain in `<out_dir>/auth_state.v1` (`0600`).
+- **No Hardcoded Default Password:** On first launch against a new `<out_dir>`, `hub` or `watch --auth` generates a cryptographically random 20-character one-time password for `admin` from `/dev/urandom`, writes it with `0600` permissions (`O_NOFOLLOW`) to `<out_dir>/bootstrap.secret`, and persists salted `PBKDF2-HMAC-SHA256` password hashes, enrolled/revoked nodes, and the audit chain in `<out_dir>/auth_state.v1` (`0600`).
 - **Durable Across Restarts:** Restarting the Hub reloads `<out_dir>/auth_state.v1` and **preserves** all users, rotated passwords, node revocations, and audit history without opening a new bootstrap. Once `admin` rotates its password on `/change-password`, `<out_dir>/bootstrap.secret` is automatically deleted.
 - **TLS & Safe Bind Enforcement:** Non-loopback binds (`0.0.0.0:8787`) are refused unless `--tls-terminated` is passed (behind a TLS-terminating reverse proxy such as nginx/Caddy/Envoy, enabling `Secure` cookies). Plaintext agent shipping to non-loopback hosts is refused unless an SSH reverse tunnel / loopback is used (or `--allow-insecure-http` is explicitly passed).
 - **Explicit Trust Root (`--key` Required):** Production binaries contain **no** embedded default signing or verification keys. Always generate your own Ed25519 keypair via `shield-cli keygen` (`0600` seed) and pass `--key <pub.hex>` explicitly.
@@ -292,6 +297,7 @@ cat ./hub_data/bootstrap.secret
 3. **Stage 3 — Enable Active Quarantine (`--strict --quarantine-dir`):**
    ```bash
    ./target/release/shield-cli watch \
+     --key ./prod.pub \
      --strict \
      --quarantine-dir /var/lib/shield/quarantine \
      --allowlist ./allow.txt \
@@ -302,26 +308,30 @@ cat ./hub_data/bootstrap.secret
      ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
    ```
    - When a **Critical** (`confidence >= 0.90`) or **High** (`confidence >= 0.85`) threat triggers and **`C-05` guardrails pass** (`telemetry_gap == false` and `effective_evidence_quality >= 0.70`), `shield-cli` automatically **moves the offending file** into `/var/lib/shield/quarantine/<sha256>_<name>.quarantined`, strips execute permissions (`chmod 0400`), writes a `.meta.json` forensic sidecar with the original path and `SHA-256`, and records `QUARANTINED -> <dest>` in the dashboard and `SHA-256` hash-chained ledger.
-   - For **CI/CD pipeline blocking**, use `shield-cli triage --fail-on high <dir>` (exits with code `3` when findings meet or exceed the threshold).
+   - For **CI/CD pipeline blocking**, use `shield-cli triage --key ./prod.pub --fail-on high <dir>` (exits with code `3` when findings meet or exceed the threshold).
 
 ---
 
 ### 3. Complete CLI Flags & Options Reference (`watch`, `hub`, `enroll`, `triage`)
 
+Run `shield-cli --help` or `shield-cli --version` for global usage and build target info.
+
 #### `shield-cli watch` Flags
 | Flag | Default | Description |
 | :--- | :---: | :--- |
+| `--key <pub.hex>` | **required** | 32-byte Ed25519 public key (hex file) used to verify `.shld` model and rule bundles. |
 | `--auth` | off | Enables Zero-Trust authentication (`/login`, `/change-password`, RBAC, CSRF, brute-force lockout, signed `/api/ingest`) on the built-in web server. |
-| `--ws <ip:port>` | off | Starts the offline HTTP + WebSocket dashboard, Prometheus `/metrics`, and `/api/state` JSON endpoint on `<ip:port>` (e.g. `127.0.0.1:8787` or `0.0.0.0:8787`). |
+| `--ws <ip:port>` | off | Starts the offline HTTP + WebSocket dashboard, Prometheus `/metrics`, and `/api/state` JSON endpoint on `<ip:port>` (e.g. `127.0.0.1:8787`). |
+| `--tls-terminated` | off | Required when binding `--ws` to a non-loopback address (`0.0.0.0:8787`); asserts a TLS-terminating reverse proxy sits in front and enables `Secure` cookies. |
+| `--allow-insecure-http` | off | Explicit opt-in to allow plaintext HTTP `--ship-to` to a non-loopback Hub (not recommended outside trusted isolated LANs; prefer SSH tunnel or VPN/TLS). |
 | `--live-linux` | off | Enables real-time Linux host sensors: user-space `/proc` process launches (filters kernel `kworker` threads), `/proc/net/tcp` `LISTEN` & external `ESTABLISHED` sockets, hot drop directories (`/tmp`, `/dev/shm`), and readable `/var/log/auth.log` + `/var/log/audit/audit.log`. |
 | `--tail-log <path>` | none | Tails an additional custom log file in real time (requires `--live-linux`), running `RulePack` + `auditd` + SSH/sudo pattern detection on newly appended lines. |
 | `--ship-to <host:port>` | off | Pushes signed telemetry (`{"kind":"metrics"}` heartbeats every cycle, even with `0` incidents) and live incidents (`{"kind":"incident"}`) to a remote Hub or `watch --auth` collector via `POST /api/ingest`. |
-| `--node-keys <dir>` | none | Directory containing the node's enrolled `node.ed25519.seed` and `node.pq_wots.root` generated by `shield-cli enroll`. Signs every outbound request with `Ed25519(ts || nonce || body)`. |
+| `--node-keys <dir>` | none | Directory containing the node's enrolled `node.ed25519.seed` (`0600`) and `node.pq_wots.root` generated by `shield-cli enroll`. Signs every outbound request with `Ed25519(ts || nonce || body)`. |
 | `--tag <env>` | `sandbox` | Logical environment / group tag shown in the dashboard, Prometheus labels, and fleet search (e.g. `prod-linux-01`, `swift-gw`, `dmz-eu`). |
 | `--cycles <N>` | `1` | Number of monitoring cycles to execute. Use **`--cycles 0`** for continuous daemon mode (infinite loop). |
 | `--interval-ms <MS>` | `1000` | Polling & heartbeat interval in milliseconds (e.g. `5000` = 5 seconds, `10000` = 10 seconds). |
 | `--rules <rules.shld>` | none | Signed `SHRL v2` rule bundle (compiled from YARA / Sigma / Suricata) verified via Ed25519 before loading. |
-| `--key <pub.hex>` | dev key | Custom 32-byte Ed25519 public key (hex file) used to verify `.shld` model and rule bundles. |
 | `--allowlist <file>` | none | Path to allowlist file (`rule:<id>`, `comm:<name>`, `sha256:<hex>`). Suppressed hits are still counted in `suppressed_allowlist`. |
 | `--strict` | off | Switches policy engine from `ObserveOnly` to `StrictOffline` (enables active enforcement when `C-05` guardrails pass). |
 | `--quarantine-dir <dir>` | none | Destination directory for active file quarantine when `--strict` triggers (`chmod 0400` + `.meta.json` sidecar). |
@@ -329,10 +339,9 @@ cat ./hub_data/bootstrap.secret
 #### `shield-cli hub`, `enroll`, and `triage` Flags
 | Command | Flags | Description |
 | :--- | :--- | :--- |
-| **`hub`** | `--bind <ip:port>`, `--cycles <N>`, `--interval-ms <MS>` | Standalone Zero-Trust multi-host collector & SOC dashboard (`--auth` always enabled). |
-| **`enroll`** | `--hub <host:port>`, `--token <hex>`, `--tag <env>` | Consumes a one-time invite token (10-min TTL), generates local `Ed25519` + `NIST PQ-WOTS+` keys, and pins the node's public keys on the Hub. |
-| **`triage`** | `--bundles-dir <dir>`, `--key <pub.hex>`, `--allowlist <file>`, `--fail-on <medium\|high\|critical>`, `--out-sarif <file>` | Auto-detects `pcap`, `Zeek TSV`, `JSONL`, `audit.log`, single binary, or directory; exits with code `3` when `--fail-on` is exceeded. |
-| **Env Var** | `SHIELD_RANDOM_BOOTSTRAP=1` | Generates a random 20-char admin bootstrap password from `/dev/urandom` instead of `SHIELD-Prime-Init!`. |
+| **`hub`** | `[--bind 127.0.0.1:8787] [--tls-terminated] [--cycles N] [--interval-ms MS] <out_dir>` | Standalone Zero-Trust multi-host collector & SOC dashboard (`--auth` always enabled). Writes first-run CSPRNG admin password to `<out_dir>/bootstrap.secret` (`0600`). |
+| **`enroll`** | `--hub <host:port> --token <hex> [--tag env] [--allow-insecure-http] <node_dir>` | Consumes a one-time invite token (10-min TTL), generates local `Ed25519` (`0600`) + experimental `PQ-WOTS+` keys, and pins the node's public keys on the Hub. |
+| **`triage`** | `--key <pub.hex> [--bundles-dir ./release] [--allowlist allow.txt] [--fail-on medium\|high\|critical] [--out-sarif out.sarif.json] <target>` | Auto-detects `pcap`, `Zeek TSV`, `JSONL`, `audit.log`, single binary, or directory; exits with code `3` when `--fail-on` is exceeded. |
 
 ---
 
@@ -344,6 +353,7 @@ Use this when your SOC workstation/Hub is behind NAT or bound strictly to loopba
 ```bash
 # Step 1 (Local Workstation): Start the secured Hub / Watchdog on loopback
 ./target/release/shield-cli watch \
+  --key ./prod.pub \
   --auth \
   --tag local-soc \
   --ws 127.0.0.1:8787 \
@@ -352,8 +362,9 @@ Use this when your SOC workstation/Hub is behind NAT or bound strictly to loopba
   --rules ./unified_rules.shld \
   ./bytescope_elf_ed25519.shld ./watch_in ./watch_out
 
-# Step 2 (Browser): Log in at http://127.0.0.1:8787/login (admin / SHIELD-Prime-Init!),
-# rotate password, open "Connect Nodes & Fleet", and click "Generate One-Time Invite Command".
+# Step 2 (Browser): Read the generated one-time password from ./watch_out/bootstrap.secret,
+# log in at http://127.0.0.1:8787/login as `admin`, rotate the password on /change-password,
+# then open "Connect Nodes & Fleet" and click "Generate One-Time Invite Command".
 
 # Step 3 (Local Workstation): Open a persistent SSH reverse tunnel gateway to the remote server
 # (forwards remote 127.0.0.1:18787 -> local Hub 127.0.0.1:8787; works through jump/bastion hosts via -J user@bastion)
@@ -369,6 +380,7 @@ ssh user@prod-linux-01 'cd ~/shield && ./target/release/shield-cli enroll \
 # Step 5 (Remote Server): Launch the continuous --live-linux daemon shipping every 5s through the tunnel gateway
 ssh -f user@prod-linux-01 'pkill -x shield-cli 2>/dev/null || true; sleep 1; cd ~/shield && \
   nohup ./target/release/shield-cli watch \
+    --key ./prod.pub \
     --live-linux \
     --tag prod-linux-01 \
     --ship-to 127.0.0.1:18787 \
@@ -379,7 +391,7 @@ ssh -f user@prod-linux-01 'pkill -x shield-cli 2>/dev/null || true; sleep 1; cd 
     ./bytescope_elf_ed25519.shld ~/shield/watch_in ~/shield/ship_out \
     > ~/shield/ship_out.log 2>&1 < /dev/null &'
 ```
-> **Note:** Whenever the Hub is restarted and you run a fresh `enroll` (which rotates `node.ed25519.seed`), always restart the remote `shield-cli watch` daemon so it loads the new signing key. To also stream `/var/log/auth.log` and `/var/log/audit/audit.log`, run the remote agent as `root` or add the service user to the `adm` group (`sudo usermod -aG adm <user>`).
+> **Note:** Whenever you re-enroll a node (which rotates `node.ed25519.seed`), restart the remote `shield-cli watch` daemon so it loads the new signing key. To also stream `/var/log/auth.log` and `/var/log/audit/audit.log`, run the remote agent as `root` or add the service user to the `adm` group (`sudo usermod -aG adm <user>`).
 
 #### Scenario B — Corporate LAN / Air-Gapped Segment via Bastion Jump Host (`-J`)
 If the remote server sits inside an isolated VLAN reachable only through a bastion/gateway host (`bastion.corp.local`), chain `-J` in Step 3:
@@ -388,14 +400,15 @@ ssh -fN -J ops@bastion.corp.local -R 18787:127.0.0.1:8787 -o ServerAliveInterval
 ```
 Then run Steps 4 and 5 identically via `ssh -J ops@bastion.corp.local ops@10.20.30.40 ...`.
 
-#### Scenario C — Direct LAN / VPN Fleet (100+ Servers, No SSH Tunnel)
+#### Scenario C — Direct Isolated LAN / VPN Fleet (100+ Servers, Behind TLS Reverse Proxy)
 ```bash
-# On central SOC Hub server (10.0.1.10):
-SHIELD_RANDOM_BOOTSTRAP=1 ./target/release/shield-cli hub --bind 0.0.0.0:8787 /var/lib/shield/hub
+# On central SOC Hub server (10.0.1.10, behind nginx/Caddy/Envoy TLS termination):
+./target/release/shield-cli hub --bind 0.0.0.0:8787 --tls-terminated /var/lib/shield/hub
 
-# On each Linux edge server (enroll once, then run continuously under systemd/nohup):
-./target/release/shield-cli enroll --hub 10.0.1.10:8787 --token <TOKEN> --tag prod-eu-01 /etc/shield/node_keys
+# On each Linux edge server (prefer SSH tunnel/VPN; pass --allow-insecure-http only on trusted isolated LANs):
+./target/release/shield-cli enroll --hub 10.0.1.10:8787 --allow-insecure-http --token <TOKEN> --tag prod-eu-01 /etc/shield/node_keys
 ./target/release/shield-cli watch \
+  --key /etc/shield/prod.pub \
   --live-linux \
   --tail-log /var/log/auth.log \
   --strict \
@@ -403,10 +416,10 @@ SHIELD_RANDOM_BOOTSTRAP=1 ./target/release/shield-cli hub --bind 0.0.0.0:8787 /v
   --allowlist /etc/shield/allow.txt \
   --tag prod-eu-01 \
   --ship-to 10.0.1.10:8787 \
+  --allow-insecure-http \
   --node-keys /etc/shield/node_keys \
   --cycles 0 \
   --interval-ms 5000 \
-  --key /etc/shield/prod.pub \
   --rules /etc/shield/unified_rules.shld \
   /etc/shield/bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
 ```
@@ -415,75 +428,56 @@ SHIELD_RANDOM_BOOTSTRAP=1 ./target/release/shield-cli hub --bind 0.0.0.0:8787 /v
 
 ## 🚀 Quick Start
 
-### Install and start the Hub (Debian/Ubuntu, x86_64/arm64)
+### Install and Start the Hub (Debian/Ubuntu, `x86_64` & `aarch64`)
 
-After a tagged GitHub release is published, install the latest Hub and start its
-systemd service with one command:
+- **Supported platforms:** Debian / Ubuntu on `x86_64` (`amd64`) and `aarch64` (`arm64`) (`glibc` binaries).
+- **Requirements:** `root` / `sudo`, `systemd`, `curl`.
+- **Scope:** `scripts/install.sh` currently installs **the Hub role only** (`--role hub`). Remote agent enrollment with a one-time invite token is configured separately via `shield-cli enroll` + `watch`.
 
+**Install the latest release:**
 ```bash
 (tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role hub)
 ```
 
-The installer checks the downloaded binary and unit against `SHA256SUMS`, creates
-the `shield` system user and private data directory, and starts the Hub on
-`127.0.0.1:8787`. To pin a release, append `--version vX.Y.Z` after `--role hub`.
-Read the first-run admin secret with
-`sudo cat /var/lib/shield/data/bootstrap.secret`. Put a TLS reverse proxy in front
-of the loopback listener for remote access. Public releases also receive GitHub
-build provenance attestations; private repositories can enable them on GitHub
-Enterprise by setting the `SHIELD_ATTEST_PRIVATE` repository variable to `true`.
-Users can verify a downloaded binary with
-`gh attestation verify <binary> -R vlasenkofedor/shield`. The installer checks
-SHA-256 sums; it does not verify the provenance attestation automatically.
-
-### Установка Hub через curl
-
-- **Поддерживаемые системы и архитектуры:** Debian / Ubuntu, `x86_64` (`amd64`) и `aarch64` (`arm64`).
-- **Требования:** `root` / `sudo`, `systemd`, `curl`.
-- **Область действия:** `scripts/install.sh` сейчас устанавливает **только Hub** (`--role hub`); установка удалённого агента с invite/enroll-токеном в этот установщик не входит.
-
-**Установка последней версии (`latest`):**
-```bash
-(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role hub)
-```
-
-**Установка закреплённого релиза (`v0.1.1`):**
+**Install a pinned release (`v0.1.1`):**
 ```bash
 (tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/download/v0.1.1/install.sh && sudo bash "$tmp" --role hub --version v0.1.1)
 ```
 
-**Что делает установщик:**
-- Скачивает архив `shield-cli-linux-<arch>-gnu.tar.gz`, `shield-hub.service` и `SHA256SUMS`, сверяет контрольные суммы через `sha256sum --check` до установки.
-- Создаёт системного пользователя `shield` (`/usr/sbin/nologin`), защищённые каталоги `/var/lib/shield` и `/var/lib/shield/data` (`0700`), устанавливает `/usr/local/bin/shield-cli` (`0755`) и запускает `systemd`-сервис `shield-hub.service`.
+**What the installer does:**
+- Downloads `shield-cli-linux-<arch>-gnu.tar.gz`, `shield-hub.service`, and `SHA256SUMS`, and verifies all checksums via `sha256sum --check` before installing.
+- Creates the `shield` system user (`/usr/sbin/nologin`) and private directories `/var/lib/shield` and `/var/lib/shield/data` (`0700`), installs `/usr/local/bin/shield-cli` (`0755`), and enables/starts `shield-hub.service`.
 
-**Проверка работы сервиса:**
+**Verify the running service:**
 ```bash
 sudo systemctl status shield-hub.service
 sudo journalctl -u shield-hub.service -f
 curl -fsSI http://127.0.0.1:8787/login
 ```
 
-**Первый вход, сеть и проверка provenance:**
-- Прочитайте одноразовый пароль администратора (создаётся только при первом запуске):
+**First-run login, network exposure & build provenance:**
+- Read the one-time admin bootstrap password (generated only on first startup):
   ```bash
   sudo cat /var/lib/shield/data/bootstrap.secret
   ```
-  Откройте `http://127.0.0.1:8787/login` (логин `admin`) и **сразу смените пароль** на `/change-password` — после смены `bootstrap.secret` удаляется автоматически.
-- По умолчанию Hub слушает только loopback **`127.0.0.1:8787`**. Для удалённого доступа разместите перед ним TLS reverse proxy (`nginx` / `Caddy` / `Envoy`).
-- Установщик проверяет `SHA256SUMS`, но **сам не проверяет GitHub provenance attestation автоматически**. Чтобы проверить подлинность сборки бинарника вручную, выполните:
+  Open `http://127.0.0.1:8787/login` (username `admin`) and **rotate the password immediately** on `/change-password` — `bootstrap.secret` is deleted automatically afterward.
+- By default, the Hub listens only on loopback **`127.0.0.1:8787`**. Place a TLS-terminating reverse proxy (`nginx` / `Caddy` / `Envoy`) in front of it for remote access.
+- Public releases include GitHub **SLSA v1** build provenance attestations (`actions/attest@v4`; private forks on GitHub Enterprise can enable them by setting repository variable `SHIELD_ATTEST_PRIVATE=true`). The installer checks `SHA256SUMS`, **not** the provenance attestation automatically; verify the installed binary manually with:
   ```bash
   gh attestation verify /usr/local/bin/shield-cli -R vlasenkofedor/shield
   ```
 
+### Build & Run from Source
+
 > **Note:** This repository contains the open-source Rust engine, compilers, sensors, and UI. Pre-trained model weights (`.shld` / `.bin`) and training datasets are excluded from Git; generate your own Ed25519 keys and compile YARA/Sigma/Suricata rule packs locally:
 
 ```bash
-# 1. Build & run the full workspace test suite (35 tests)
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --release --workspace
+# 1. Build & run the full workspace test suite (35 tests, Rust 1.88+)
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --release --workspace --locked
 cargo build --release -p shield-cli
 
-# 2. Generate offline Ed25519 signing keys
+# 2. Generate offline Ed25519 signing keys (prod.seed is written with 0600 permissions)
 ./target/release/shield-cli keygen prod.seed prod.pub
 
 # 3. Compile & sign YARA / Sigma / Suricata rules into a .shld v3 bundle
@@ -495,20 +489,19 @@ cargo build --release -p shield-cli
 ./target/release/shield-cli verify --key prod.pub unified.shld
 
 # 5. One-command sandbox triage (auto-detects pcap/zeek/jsonl/audit.log/binary/dir)
-./target/release/shield-cli triage --bundles-dir ./release --fail-on high --out-sarif report.sarif.json ./target_dump_or_dir
+./target/release/shield-cli triage --key prod.pub --bundles-dir ./release --fail-on high --out-sarif report.sarif.json ./target_dump_or_dir
 
 # 6. Start autonomous offline watchdog with local WebSocket, Prometheus /metrics, and HTML dashboard
-./target/release/shield-cli watch --tag swift-sandbox --ws 127.0.0.1:8787 --cycles 0 --key prod.pub --rules unified.shld <bytescope.shld> ./watch_in ./watch_out
+./target/release/shield-cli watch --key prod.pub --tag swift-sandbox --ws 127.0.0.1:8787 --cycles 0 --rules unified.shld <bytescope.shld> ./watch_in ./watch_out
 
-# 7. Multi-host LAN / Air-Gapped Hub + Agents (or via Docker Compose)
-./target/release/shield-cli hub --bind 0.0.0.0:8787 ./hub_data
-./target/release/shield-cli watch --ship-to 10.0.1.10:8787 --tag prod-node-01 --cycles 0 <bytescope.shld> ./watch_in ./watch_out
+# 7. Multi-host Zero-Trust Hub (or via Docker Compose)
+./target/release/shield-cli hub --bind 127.0.0.1:8787 ./hub_data
 docker compose up -d --build
 ```
 
-Compose keeps Hub state in the `shield-prime-hub-data` named volume. If upgrading
-an older Compose deployment that used `./data/hub`, copy that directory into the
-volume before the first startup with the new Compose file:
+### Docker Compose Persistence & Volume Migration
+
+Compose stores Hub state in the `shield-prime-hub-data` named volume (running as non-root `UID:GID 10001:10001` with a read-only root filesystem). If upgrading an older Compose deployment that used a `./data/hub` bind mount, migrate that directory into the named volume before starting the updated stack:
 
 ```bash
 docker compose down
