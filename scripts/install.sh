@@ -231,6 +231,7 @@ else
   [[ -f "$env_file" && -r "$env_file" && ! -L "$env_file" ]] \
     || die "cannot determine previous agent mode: $env_file is missing or not a regular file; stop $AGENT_SERVICE_NAME, inspect config, and re-run"
 
+  # shellcheck disable=SC2016
   legacy_ebpf="$(env -i bash -c 'set -e; source "$1"; printf "%s" "${SHIELD_EBPF-__UNSET__}"' _ "$env_file" 2>/dev/null)" \
     || die "could not parse $env_file; fix syntax errors before upgrading"
   case "$legacy_ebpf" in
