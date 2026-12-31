@@ -447,6 +447,16 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
             }
             return;
         }
+        if request_line.starts_with("POST /api/nodes/reactivate") {
+            let hid = extract_json_str(&body_str, "host_id").unwrap_or_default();
+            let Ok(mut auth) = auth_mtx.lock() else { return };
+            match auth.reactivate_node(&sess.token, csrf_hdr, &hid, now) {
+                Ok(()) => send_json(&mut stream, "200 OK", "{\"ok\":true}"),
+                Err(AuthError::Forbidden) => send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}"),
+                Err(e) => send_json(&mut stream, "400 Bad Request", &format!("{{\"error\":\"{e:?}\"}}")),
+            }
+            return;
+        }
         if request_line.starts_with("GET /api/audit") {
             if !sess.role.can_export_reports() {
                 send_json(&mut stream, "403 Forbidden", "{\"error\":\"forbidden\"}");

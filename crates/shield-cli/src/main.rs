@@ -11,7 +11,9 @@ use std::process;
 use std::time::Instant;
 
 use shield_auth::pq_wots::WotsKeypair;
-use shield_auth::{AuthEngine, DEFAULT_BOOTSTRAP_PASSWORD, DEFAULT_PBKDF2_ITERS};
+use shield_auth::{
+    build_ingest_signing_message, AuthEngine, DEFAULT_BOOTSTRAP_PASSWORD, DEFAULT_PBKDF2_ITERS,
+};
 use shield_bundle::{ed25519, hex_encode, pack_bundle, sha256, verify_bundle, SlotRegistry, SUPPORTED_SCHEMA};
 use shield_bytescope::{inspect_structure, localize_hotspots, BinaryFormat, ByteScopeEngine};
 use shield_core::{EntityKind, EntityStore, EsdrRouter, RouteDecision, XorSieve};
@@ -1417,13 +1419,31 @@ fn load_allowlist(path: Option<&str>) -> Allowlist {
         .unwrap_or_default()
 }
 
-fn post_json_to_hub(addr: &str, json_body: &str) {
-    use std::io::Write;
+fn post_json_to_hub(addr: &str, node_id: &str, node_seed: Option<&[u8; 32]>, json_body: &str) {
+    use std::io::{Read, Write};
     let clean = addr.strip_prefix("http://").unwrap_or(addr);
     let host_port = clean.split('/').next().unwrap_or(clean);
     if let Ok(mut stream) = std::net::TcpStream::connect(host_port) {
+        let mut extra_hdrs = String::new();
+        if let Some(seed) = node_seed {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut nonce = [0u8; 16];
+            if let Ok(mut f) = fs::File::open("/dev/urandom") {
+                let _ = f.read_exact(&mut nonce);
+            }
+            let nonce_hex = hex_encode(&nonce);
+            let msg = build_ingest_signing_message(ts, &nonce_hex, json_body.as_bytes());
+            let sig = ed25519::sign(seed, &msg);
+            extra_hdrs = format!(
+                "X-Shield-Node-Id: {node_id}\r\nX-Shield-Timestamp: {ts}\r\nX-Shield-Nonce: {nonce_hex}\r\nX-Shield-Signature: {}\r\n",
+                hex_encode(&sig)
+            );
+        }
         let req = format!(
-            "POST /api/ingest HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /api/ingest HTTP/1.1\r\nHost: {host_port}\r\n{extra_hdrs}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             json_body.len(),
             json_body
         );
@@ -1441,13 +1461,17 @@ fn cmd_watch(args: &[String]) {
     let (opt_tag, rest) = strip_named_flag(&rest, "--tag");
     let (opt_allow, rest) = strip_named_flag(&rest, "--allowlist");
     let (opt_ship, rest) = strip_named_flag(&rest, "--ship-to");
+    let (opt_node_keys, rest) = strip_named_flag(&rest, "--node-keys");
     let (opt_qdir, rest) = strip_named_flag(&rest, "--quarantine-dir");
     let (strict, rest) = has_flag(&rest, "--strict");
     let (auth_enabled, rest) = has_flag(&rest, "--auth");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch [--auth] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch [--auth] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
         process::exit(2);
     }
+    let node_seed = opt_node_keys
+        .as_deref()
+        .map(|d| read_hex_key32(&format!("{d}/node.ed25519.seed")));
     let pk = opt_pk.unwrap_or_else(dev_public_key);
     let verified = verify_bundle(&fs::read(&rest[0]).expect("read bytescope .shld"), &pk).expect("verify bytescope .shld");
     let engine = ByteScopeEngine::from_bytes(verified.payload()).expect("invalid SHBS");
@@ -1492,6 +1516,7 @@ fn cmd_watch(args: &[String]) {
     let mut metrics_ring: std::collections::VecDeque<String> = std::collections::VecDeque::with_capacity(1000);
     let mut incidents: Vec<(EvidenceBundle, PolicyAction)> = Vec::new();
     let mut rule_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut remote_fleet: std::collections::BTreeMap<String, MetricsSnapshot> = std::collections::BTreeMap::new();
     let mut lat_samples: Vec<f64> = Vec::new();
     const MAX_METRICS_LINES: usize = 1000;
     const MAX_LEDGER_BYTES: usize = 5 * 1024 * 1024;
@@ -1652,7 +1677,7 @@ fn cmd_watch(args: &[String]) {
                 }
                 if let Some(ref hub_addr) = opt_ship {
                     let msg = format!("{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}", identity.host_id, ecs);
-                    post_json_to_hub(hub_addr, &msg);
+                    post_json_to_hub(hub_addr, &identity.host_id, node_seed.as_ref(), &msg);
                 }
                 incidents.push((bundle, action));
                 if incidents.len() > MAX_INCIDENTS_MEM {
@@ -1694,12 +1719,77 @@ fn cmd_watch(args: &[String]) {
 
         if let Some(ref hub_addr) = opt_ship {
             let msg = format!("{{\"kind\":\"metrics\",\"metrics\":{}}}", snap.to_jsonl());
-            post_json_to_hub(hub_addr, &msg);
+            post_json_to_hub(hub_addr, &identity.host_id, node_seed.as_ref(), &msg);
+        }
+
+        // Drain signed telemetry & incidents pushed from remote enrolled machines
+        if let Some(ref srv) = ws_srv {
+            for item in srv.drain_ingested() {
+                if item.contains("\"kind\":\"metrics\"") {
+                    let hid = extract_json_str(&item, "host_id").unwrap_or_else(|| "remote".to_string());
+                    let hname = extract_json_str(&item, "hostname").unwrap_or_else(|| hid.clone());
+                    let etag = extract_json_str(&item, "env_tag").unwrap_or_else(|| "remote".to_string());
+                    let eps = extract_json_f64(&item, "ev_per_sec").unwrap_or(0.0);
+                    let p95 = extract_json_f64(&item, "p95_us").unwrap_or(0.0);
+                    let rss = extract_json_f64(&item, "rss_mb").unwrap_or(0.0);
+                    remote_fleet.insert(
+                        hid.clone(),
+                        MetricsSnapshot {
+                            host_id: hid,
+                            hostname: hname,
+                            env_tag: etag,
+                            events_per_sec: eps,
+                            p95_us: p95,
+                            rss_mb: rss,
+                            ..MetricsSnapshot::default()
+                        },
+                    );
+                } else if item.contains("\"kind\":\"incident\"") {
+                    let hid = extract_json_str(&item, "host_id").unwrap_or_else(|| "remote".to_string());
+                    let id = extract_json_str(&item, "id").unwrap_or_else(|| format!("SHLD-{hid}-R"));
+                    let msg = extract_json_str(&item, "message").unwrap_or_else(|| "Remote incident".to_string());
+                    let sev_n = extract_json_f64(&item, "severity").unwrap_or(1.0) as u8;
+                    let conf = extract_json_f64(&item, "confidence").unwrap_or(0.0) as f32;
+                    let nov = extract_json_f64(&item, "novelty").unwrap_or(0.0) as f32;
+                    let sev = if sev_n >= 10 {
+                        Severity::Critical
+                    } else if sev_n >= 8 {
+                        Severity::High
+                    } else if sev_n >= 5 {
+                        Severity::Medium
+                    } else {
+                        Severity::Info
+                    };
+                    let rb = EvidenceBundle {
+                        incident_id: id,
+                        model_version: "remote-agent".to_string(),
+                        schema_version: SUPPORTED_SCHEMA.to_string(),
+                        severity: sev,
+                        confidence: conf,
+                        novelty: nov,
+                        evidence_quality: 1.0,
+                        priority: conf,
+                        telemetry_gap: false,
+                        graph_truncated: false,
+                        mitre_tags: vec![format!("REMOTE:{hid}")],
+                        event_ids: vec![],
+                        artifact_offset: None,
+                        summary: msg,
+                    };
+                    let ecs = rb.to_ecs_json();
+                    srv.broadcast(&ecs);
+                    incidents.push((rb, PolicyAction::AlertOnly));
+                    if incidents.len() > MAX_INCIDENTS_MEM {
+                        incidents.remove(0);
+                    }
+                }
+            }
         }
 
         let refs: Vec<(&EvidenceBundle, PolicyAction)> = incidents.iter().map(|(b, a)| (b, *a)).collect();
         let tip_hex = hex_encode(&prev_hash);
-        let fleet = [snap.clone()];
+        let mut fleet = vec![snap.clone()];
+        fleet.extend(remote_fleet.values().cloned());
         let html = render_offline_dashboard_html_with_fleet(
             "SHIELD-Prime Offline Watchdog & Diagnostics",
             &refs,
@@ -1711,7 +1801,8 @@ fn cmd_watch(args: &[String]) {
         fs::write(out_dir.join("telemetry.metrics.jsonl"), &metrics_out).expect("write telemetry.metrics.jsonl");
         if let Some(ref srv) = ws_srv {
             srv.set_html(html);
-            srv.set_metrics(snap.to_prometheus());
+            let prom: String = fleet.iter().map(MetricsSnapshot::to_prometheus).collect();
+            srv.set_metrics(prom);
             srv.set_state_json(snap.to_jsonl());
         }
 

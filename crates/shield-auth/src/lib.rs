@@ -503,6 +503,30 @@ impl AuthEngine {
         Ok(())
     }
 
+    /// Re-activates a previously revoked node (Admin only).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Forbidden`], [`AuthError::InvalidCsrf`], or [`AuthError::NodeUnknown`].
+    pub fn reactivate_node(
+        &mut self,
+        admin_token: &str,
+        csrf: &str,
+        host_id: &str,
+        now_sec: u64,
+    ) -> Result<(), AuthError> {
+        let sess = self.validate_session(admin_token, now_sec, false)?;
+        if !sess.role.can_manage_nodes_and_users() {
+            return Err(AuthError::Forbidden);
+        }
+        if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
+            return Err(AuthError::InvalidCsrf);
+        }
+        let node = self.nodes.get_mut(host_id).ok_or(AuthError::NodeUnknown)?;
+        node.status = NodeStatus::Active;
+        self.record_audit(&sess.username, "NODE_REACTIVATED", host_id, now_sec);
+        Ok(())
+    }
+
     /// Verifies a signed `POST /api/ingest` request from an enrolled node:
     /// checks `Active` status, `|now - ts| <= 60s`, anti-replay `nonce`, and `Ed25519` signature.
     ///
