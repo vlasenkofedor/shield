@@ -28,18 +28,29 @@ while (($#)); do
   esac
 done
 
-# Validate config directory and file ownership/mode before parsing (never source/eval).
-[[ -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || fail_config "missing or unsafe $CONFIG_DIR"
-dir_uid="$(stat -c '%u' "$CONFIG_DIR")"
-dir_mode="$(stat -c '%a' "$CONFIG_DIR")"
-[[ "$dir_uid" == "0" ]] || fail_config "$CONFIG_DIR must be owned by root (got uid=$dir_uid)"
-(( (8#$dir_mode & 0022) == 0 )) || fail_config "$CONFIG_DIR must not be group/world-writable (got mode=$dir_mode)"
+# Validate config directory and file ownership/group/mode before parsing (never source/eval).
+agent_gid="$(getent group shield-agent 2>/dev/null | awk -F: '{print $3}')"
+[[ -n "$agent_gid" ]] || fail_config "required group 'shield-agent' not found"
 
-[[ -r "$CONFIG" && -f "$CONFIG" && ! -L "$CONFIG" ]] || fail_config "missing or unsafe $CONFIG"
-cfg_uid="$(stat -c '%u' "$CONFIG")"
-cfg_mode="$(stat -c '%a' "$CONFIG")"
-[[ "$cfg_uid" == "0" ]] || fail_config "$CONFIG must be owned by root (got uid=$cfg_uid)"
-(( (8#$cfg_mode & 0137) == 0 )) || fail_config "$CONFIG must have mode 0640 or 0600 (got mode=$cfg_mode)"
+[[ -d "$CONFIG_DIR" && -x "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] \
+  || fail_config "missing, untraversable, or unsafe $CONFIG_DIR (expected root:shield-agent 0750)"
+dir_meta="$(stat -c '%u %g %a' "$CONFIG_DIR" 2>/dev/null)" \
+  || fail_config "cannot inspect $CONFIG_DIR (expected root:shield-agent 0750)"
+read -r dir_uid dir_gid dir_mode <<< "$dir_meta"
+[[ "$dir_uid" == "0" && "$dir_gid" == "$agent_gid" ]] \
+  || fail_config "$CONFIG_DIR must be owned by root:shield-agent (got uid=$dir_uid gid=$dir_gid)"
+(( (8#$dir_mode & 0027) == 0 && (8#$dir_mode & 0050) == 0050 )) \
+  || fail_config "$CONFIG_DIR must have mode 0750 or 0550 (got mode=$dir_mode)"
+
+[[ -r "$CONFIG" && -f "$CONFIG" && ! -L "$CONFIG" ]] \
+  || fail_config "missing, unreadable, or unsafe $CONFIG (expected root:shield-agent 0640)"
+cfg_meta="$(stat -c '%u %g %a' "$CONFIG" 2>/dev/null)" \
+  || fail_config "cannot inspect $CONFIG (expected root:shield-agent 0640)"
+read -r cfg_uid cfg_gid cfg_mode <<< "$cfg_meta"
+[[ "$cfg_uid" == "0" && "$cfg_gid" == "$agent_gid" ]] \
+  || fail_config "$CONFIG must be owned by root:shield-agent (got uid=$cfg_uid gid=$cfg_gid)"
+(( (8#$cfg_mode & 0137) == 0 && (8#$cfg_mode & 0040) == 0040 )) \
+  || fail_config "$CONFIG must have mode 0640 or 0440 (got mode=$cfg_mode)"
 
 cfg_public_key=""
 cfg_bundle=""
