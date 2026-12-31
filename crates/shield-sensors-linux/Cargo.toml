@@ -3,3 +3,7 @@ name = "shield-sensors-linux"
 version = "0.1.1"
 edition = "2021"
 description = "Linux eBPF/audit/procfs/AF_PACKET sensor adapters and bounded telemetry health ring"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aya = "0.13.1"
+libc = "0.2"

@@ -8,6 +8,8 @@ mod ws_server;
 use std::env;
 use std::fs;
 use std::process;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 use std::time::Instant;
 
 use shield_auth::pq_wots::WotsKeypair;
@@ -29,6 +31,8 @@ use shield_rules::compiler::RulePack;
 use shield_rules::{
     tcp_flags, HostEventObservation, HostOp, NetworkFlowObservation, Tier0RuleEngine,
 };
+#[cfg(target_os = "linux")]
+use shield_sensors_linux::EbpfProbe;
 use shield_sensors_linux::{
     parse_audit_syscall_line, parse_proc_net_tcp_line, parse_proc_stat, BoundedTelemetryRing,
     SensorEvent, TcpSocketEntry,
@@ -1759,10 +1763,12 @@ struct LiveLinuxState {
     log_offsets: std::collections::HashMap<String, u64>,
     initialized: bool,
     tier0: Tier0RuleEngine,
+    #[cfg(target_os = "linux")]
+    ebpf: Option<EbpfProbe>,
 }
 
 impl LiveLinuxState {
-    fn new(extra_log: Option<&str>) -> Self {
+    fn new(extra_log: Option<&str>, #[cfg(target_os = "linux")] ebpf: Option<EbpfProbe>) -> Self {
         let mut log_offsets = std::collections::HashMap::new();
         for p in ["/var/log/auth.log", "/var/log/audit/audit.log"] {
             if let Ok(md) = fs::metadata(p) {
@@ -1784,6 +1790,8 @@ impl LiveLinuxState {
             log_offsets,
             initialized: false,
             tier0: Tier0RuleEngine::default(),
+            #[cfg(target_os = "linux")]
+            ebpf,
         }
     }
 }
@@ -2178,6 +2186,219 @@ fn poll_live_linux_events(
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if let Some(probe) = state.ebpf.as_ref() {
+        const MAX_EBPF_EVENTS_PER_CYCLE: usize = 512;
+        let events = probe.drain_events();
+        let drained_count = events.len();
+        for event in events.into_iter().take(MAX_EBPF_EVENTS_PER_CYCLE) {
+            let (model_version, severity, confidence, mitre_tags, detail, telemetry_gap) =
+                match event {
+                    SensorEvent::ProcessExec {
+                        pid,
+                        ppid,
+                        uid,
+                        euid,
+                        comm,
+                        ..
+                    } => {
+                        let exe = fs::read_link(format!("/proc/{pid}/exe"))
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default();
+                        let comm_clean = sanitize_telemetry_str(&comm, 40);
+                        let exe_clean = sanitize_telemetry_str(&exe, 120);
+                        let parent_comm = fs::read_to_string(format!("/proc/{ppid}/stat"))
+                            .ok()
+                            .and_then(|stat| parse_proc_stat(&stat).map(|(_, name, _)| name))
+                            .unwrap_or_else(|| "unknown".to_string());
+                        let in_container = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                            .map(|cgroup| {
+                                cgroup.contains("docker")
+                                    || cgroup.contains("kubepods")
+                                    || cgroup.contains("containerd")
+                            })
+                            .unwrap_or(false);
+                        let mut t0_hits = Vec::new();
+                        state.tier0.evaluate_host(
+                            &HostEventObservation {
+                                op: HostOp::Execve,
+                                comm: &comm_clean,
+                                parent_comm: &parent_comm,
+                                exe_path: &exe_clean,
+                                target_path: "",
+                                prev_uid: uid,
+                                new_euid: euid,
+                                in_container,
+                            },
+                            &mut t0_hits,
+                        );
+                        let mut ext_hits = Vec::new();
+                        if let Some(pack) = ext_rules {
+                            pack.scan_log_line(
+                                &format!("comm={comm_clean} exe={exe_clean}"),
+                                &mut ext_hits,
+                            );
+                            ext_hits.retain(|hit| {
+                                *rule_counts.entry(hit.rule_id.clone()).or_insert(0) += 1;
+                                !allowlist.check_rule(&hit.rule_id)
+                            });
+                        }
+                        let privileged = uid != 0 && euid == 0;
+                        let severity = if t0_hits
+                            .iter()
+                            .any(|hit| matches!(hit.severity, shield_rules::RuleSeverity::Critical))
+                            || ext_hits.iter().any(|hit| hit.severity >= 4)
+                        {
+                            Severity::Critical
+                        } else if !t0_hits.is_empty() || !ext_hits.is_empty() || privileged {
+                            Severity::High
+                        } else {
+                            Severity::Info
+                        };
+                        let confidence = match severity {
+                            Severity::Critical => 0.95,
+                            Severity::High => 0.86,
+                            Severity::Medium => 0.58,
+                            Severity::Low => 0.25,
+                            Severity::Info => 0.14,
+                        };
+                        let mut tags = vec!["LIVE:EBPF".to_string(), "LIVE:PROC".to_string()];
+                        for hit in &t0_hits {
+                            if !tags.iter().any(|tag| tag == hit.mitre_technique) {
+                                tags.push(hit.mitre_technique.to_string());
+                            }
+                        }
+                        for hit in &ext_hits {
+                            if !hit.mitre.is_empty() && !tags.iter().any(|tag| tag == &hit.mitre) {
+                                tags.push(hit.mitre.clone());
+                            }
+                        }
+                        (
+                            "live-linux-ebpf-exec",
+                            severity,
+                            confidence,
+                            tags,
+                            format!(
+                                "exec pid={pid} ppid={ppid} uid={uid}/{euid} comm={} parent={} exe={} tier0_hits={} rule_hits={}",
+                                comm_clean,
+                                sanitize_telemetry_str(&parent_comm, 40),
+                                if exe_clean.is_empty() { "n/a" } else { &exe_clean },
+                                t0_hits.len(),
+                                ext_hits.len()
+                            ),
+                            false,
+                        )
+                    }
+                    SensorEvent::ProcessPtrace {
+                        pid,
+                        ppid,
+                        uid,
+                        euid,
+                        comm,
+                        ..
+                    } => (
+                        "live-linux-ebpf-ptrace",
+                        Severity::High,
+                        0.86,
+                        vec!["LIVE:EBPF".to_string(), "T1055".to_string()],
+                        format!(
+                            "ptrace syscall pid={pid} ppid={ppid} uid={uid}/{euid} comm={}",
+                            sanitize_telemetry_str(&comm, 40)
+                        ),
+                        false,
+                    ),
+                    SensorEvent::NetworkConnect {
+                        pid,
+                        ppid,
+                        uid,
+                        euid,
+                        comm,
+                        dst_ip,
+                        dst_port,
+                        ..
+                    } => {
+                        let suspicious = is_suspicious_port(dst_port);
+                        (
+                            "live-linux-ebpf-connect",
+                            if suspicious { Severity::High } else { Severity::Info },
+                            if suspicious { 0.84 } else { 0.12 },
+                            if suspicious {
+                                vec!["LIVE:EBPF".to_string(), "T1571".to_string()]
+                            } else {
+                                vec!["LIVE:EBPF".to_string(), "LIVE:NET".to_string()]
+                            },
+                            format!(
+                                "IPv4 connect attempt pid={pid} ppid={ppid} uid={uid}/{euid} comm={} dst={}:{}",
+                                sanitize_telemetry_str(&comm, 40),
+                                fmt_ipv4(dst_ip),
+                                dst_port
+                            ),
+                            false,
+                        )
+                    }
+                    SensorEvent::TelemetryGap {
+                        dropped_count,
+                        reason,
+                    } => (
+                        "live-linux-ebpf-gap",
+                        Severity::Medium,
+                        0.50,
+                        vec!["LIVE:EBPF".to_string(), "TELEMETRY:GAP".to_string()],
+                        format!("eBPF telemetry lost {dropped_count} event(s): {reason}"),
+                        true,
+                    ),
+                    SensorEvent::NetworkPacket { .. } => continue,
+                };
+            seq += 1;
+            out.push(EvidenceBundle {
+                incident_id: format!("SHLD-{}-{}", identity.host_id, seq),
+                model_version: model_version.to_string(),
+                schema_version: SUPPORTED_SCHEMA.to_string(),
+                severity,
+                confidence,
+                novelty: if severity == Severity::Info {
+                    0.12
+                } else {
+                    0.70
+                },
+                evidence_quality: if telemetry_gap { 0.45 } else { 0.90 },
+                priority: confidence,
+                telemetry_gap,
+                graph_truncated: false,
+                mitre_tags,
+                event_ids: vec![format!("ebpf:{seq}")],
+                artifact_offset: None,
+                summary: format!(
+                    "[{} | {}] [eBPF] {detail}",
+                    identity.hostname, identity.env_tag
+                ),
+            });
+        }
+        if drained_count > MAX_EBPF_EVENTS_PER_CYCLE {
+            let dropped_count = (drained_count - MAX_EBPF_EVENTS_PER_CYCLE) as u64;
+            seq += 1;
+            out.push(EvidenceBundle {
+                incident_id: format!("SHLD-{}-{}", identity.host_id, seq),
+                model_version: "live-linux-ebpf-gap".to_string(),
+                schema_version: SUPPORTED_SCHEMA.to_string(),
+                severity: Severity::Medium,
+                confidence: 0.50,
+                novelty: 0.50,
+                evidence_quality: 0.45,
+                priority: 0.50,
+                telemetry_gap: true,
+                graph_truncated: false,
+                mitre_tags: vec!["LIVE:EBPF".to_string(), "TELEMETRY:GAP".to_string()],
+                event_ids: vec![format!("ebpf-dropped:{dropped_count}")],
+                artifact_offset: None,
+                summary: format!(
+                    "[{} | {}] [eBPF] per-cycle processing limit dropped {dropped_count} queued event(s)",
+                    identity.hostname, identity.env_tag
+                ),
+            });
+        }
+    }
+
     if !state.initialized {
         seq += 1;
         out.push(EvidenceBundle {
@@ -2211,6 +2432,68 @@ fn poll_live_linux_events(
     out
 }
 
+#[cfg(target_os = "linux")]
+fn cmd_ebpf_check(args: &[String]) {
+    if !args.is_empty() {
+        eprintln!("Usage: shield-cli ebpf-check");
+        process::exit(2);
+    }
+    let probe = EbpfProbe::load().unwrap_or_else(|error| {
+        eprintln!("[EBPF CHECK] FAIL: {error}");
+        process::exit(1);
+    });
+    println!(
+        "[EBPF CHECK] programs attached: sched_process_exec, sys_enter_ptrace, sys_enter_connect"
+    );
+
+    let status = process::Command::new("/bin/true")
+        .status()
+        .unwrap_or_else(|error| {
+            eprintln!("[EBPF CHECK] FAIL: could not start /bin/true: {error}");
+            process::exit(1);
+        });
+    if !status.success() {
+        eprintln!("[EBPF CHECK] FAIL: /bin/true returned {status}");
+        process::exit(1);
+    }
+    let _ = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
+        Duration::from_millis(100),
+    );
+    std::thread::sleep(Duration::from_millis(350));
+    let events = probe.drain_events();
+    let saw_exec = events
+        .iter()
+        .any(|event| matches!(event, SensorEvent::ProcessExec { comm, .. } if comm == "true"));
+    let saw_connect = events.iter().any(|event| {
+        matches!(
+            event,
+            SensorEvent::NetworkConnect {
+                dst_ip: [127, 0, 0, 1],
+                dst_port: 9,
+                ..
+            }
+        )
+    });
+    if !saw_exec || !saw_connect {
+        eprintln!(
+            "[EBPF CHECK] FAIL: event stream incomplete (exec={saw_exec}, connect={saw_connect}, events={})",
+            events.len()
+        );
+        process::exit(1);
+    }
+    println!(
+        "[EBPF CHECK] PASS: exec and IPv4 connect events received (events={}, ptrace program attached)",
+        events.len()
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cmd_ebpf_check(_args: &[String]) {
+    eprintln!("shield-cli: ebpf-check is supported only on Linux");
+    process::exit(1);
+}
+
 fn cmd_watch(args: &[String]) {
     let (opt_pk, rest) = strip_key_flag(args);
     let (opt_rules, rest) = strip_named_flag(&rest, "--rules");
@@ -2224,12 +2507,17 @@ fn cmd_watch(args: &[String]) {
     let (opt_qdir, rest) = strip_named_flag(&rest, "--quarantine-dir");
     let (opt_tail_log, rest) = strip_named_flag(&rest, "--tail-log");
     let (live_linux, rest) = has_flag(&rest, "--live-linux");
+    let (ebpf_enabled, rest) = has_flag(&rest, "--ebpf");
     let (strict, rest) = has_flag(&rest, "--strict");
     let (auth_enabled, rest) = has_flag(&rest, "--auth");
     let (tls_terminated, rest) = has_flag(&rest, "--tls-terminated");
     let (allow_insecure_http, rest) = has_flag(&rest, "--allow-insecure-http");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch --key <pub.hex> [--auth] [--tls-terminated] [--allow-insecure-http] [--live-linux] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch --key <pub.hex> [--auth] [--tls-terminated] [--allow-insecure-http] [--live-linux [--ebpf]] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        process::exit(2);
+    }
+    if ebpf_enabled && !live_linux {
+        eprintln!("shield-cli: --ebpf requires --live-linux");
         process::exit(2);
     }
     let node_seed = opt_node_keys
@@ -2248,6 +2536,21 @@ fn cmd_watch(args: &[String]) {
 
     let out_dir = std::path::Path::new(&rest[2]);
     fs::create_dir_all(out_dir).expect("create out_dir");
+
+    #[cfg(target_os = "linux")]
+    let ebpf_probe = if ebpf_enabled {
+        Some(EbpfProbe::load().unwrap_or_else(|error| {
+            eprintln!("shield-cli: eBPF startup failed: {error}");
+            process::exit(1);
+        }))
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    if ebpf_enabled {
+        eprintln!("shield-cli: --ebpf is supported only on Linux");
+        process::exit(1);
+    }
 
     let ws_srv = opt_ws.as_deref().map(|addr| {
         let init = render_offline_dashboard_html_with_fleet("SHIELD-Prime Offline Watchdog", &[], "genesis", &[]);
@@ -2298,7 +2601,14 @@ fn cmd_watch(args: &[String]) {
     let mut total_scanned = 0u64;
     let mut total_ship_drops = 0u64;
     let mut total_gaps = 0u64;
+    #[cfg(target_os = "linux")]
+    let mut live_state =
+        live_linux.then(|| LiveLinuxState::new(opt_tail_log.as_deref(), ebpf_probe));
+    #[cfg(not(target_os = "linux"))]
     let mut live_state = live_linux.then(|| LiveLinuxState::new(opt_tail_log.as_deref()));
+    if ebpf_enabled {
+        println!("[WATCH] eBPF attached: sched_process_exec, sys_enter_ptrace, sys_enter_connect");
+    }
     let mut watch_dirs: Vec<String> = vec![rest[1].clone()];
     if live_linux {
         for hot in ["/tmp", "/dev/shm"] {
@@ -2556,9 +2866,15 @@ fn cmd_watch(args: &[String]) {
             );
             for mut bundle in live_bundles {
                 total_scanned += 1;
-                // Honest coverage: periodic user-space polling is not kernel eBPF; mark lower quality on gaps
-                bundle.evidence_quality = if cycle_gap { 0.55 } else { 0.75 };
-                bundle.telemetry_gap = cycle_gap;
+                // Polling observations have lower quality than direct kernel events.
+                if bundle.model_version.starts_with("live-linux-ebpf-") {
+                    if cycle_gap {
+                        bundle.evidence_quality = bundle.evidence_quality.min(0.55);
+                    }
+                } else {
+                    bundle.evidence_quality = if cycle_gap { 0.55 } else { 0.75 };
+                }
+                bundle.telemetry_gap |= cycle_gap;
                 let action = policy.evaluate(&bundle);
                 let ecs = bundle.to_ecs_json();
                 let mut chain_in = Vec::with_capacity(32 + ecs.len());
@@ -3145,14 +3461,14 @@ fn cmd_enroll(args: &[String]) {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: shield-cli <keygen|pack|verify|doctor|watch|hub|enroll|triage|compile-rules|merge-rules|scan-rules|replay-audit|soak|infer|scan|scan-dir|replay-stream|monitor|bench-vs> ...");
+        eprintln!("Usage: shield-cli <keygen|pack|verify|doctor|watch|ebpf-check|hub|enroll|triage|compile-rules|merge-rules|scan-rules|replay-audit|soak|infer|scan|scan-dir|replay-stream|monitor|bench-vs> ...");
         process::exit(2);
     }
     match args[1].as_str() {
         "-h" | "--help" | "help" => {
             println!("SHIELD-Prime CLI v{}", env!("CARGO_PKG_VERSION"));
             println!("Usage: shield-cli <command> [options]");
-            println!("Commands: keygen, pack, verify, doctor, watch, hub, enroll, triage, compile-rules, merge-rules, scan-rules, replay-audit, soak, infer, scan, scan-dir, replay-stream, monitor, bench-vs");
+            println!("Commands: keygen, pack, verify, doctor, watch, ebpf-check, hub, enroll, triage, compile-rules, merge-rules, scan-rules, replay-audit, soak, infer, scan, scan-dir, replay-stream, monitor, bench-vs");
             println!("Run `shield-cli <command>` without arguments for command-specific flags.");
         }
         "-V" | "--version" => {
@@ -3168,6 +3484,7 @@ fn main() {
         "verify" => cmd_verify(&args[2..]),
         "doctor" => cmd_doctor(&args[2..]),
         "watch" => cmd_watch(&args[2..]),
+        "ebpf-check" => cmd_ebpf_check(&args[2..]),
         "hub" => cmd_hub(&args[2..]),
         "enroll" => cmd_enroll(&args[2..]),
         "triage" => cmd_triage(&args[2..]),

@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Build static release binary (0 external Rust crates, Rust 1.88+ for edition 2024)
+# Stage 1: Build release binary and embedded CO-RE eBPF object
 FROM rust:1.88-bookworm AS builder
+RUN apt-get update && apt-get install --no-install-recommends -y clang libbpf-dev && \
+    rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates

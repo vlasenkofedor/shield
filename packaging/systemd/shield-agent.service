@@ -1,23 +1,31 @@
 [Unit]
-Description=SHIELD-Prime Linux Live Sensor Agent
+Description=SHIELD-Prime Linux Sensor Agent
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=shield-agent
 Group=shield-agent
-EnvironmentFile=-/etc/shield-agent/agent.env
+EnvironmentFile=/etc/shield-agent/agent.env
 ExecStart=/usr/local/libexec/shield-agent-start
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=78
-StandardOutput=journal
-StandardError=journal
-UMask=0077
 NoNewPrivileges=yes
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
+LimitMEMLOCK=16777216
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
 ReadWritePaths=/var/lib/shield-agent/out
 
 [Install]

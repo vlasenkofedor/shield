@@ -6,6 +6,12 @@
 
 use std::collections::VecDeque;
 
+#[cfg(target_os = "linux")]
+mod ebpf;
+
+#[cfg(target_os = "linux")]
+pub use ebpf::EbpfProbe;
+
 /// Telemetry health counters emitted alongside every monitoring interval (`C-04`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SensorHealth {
@@ -26,6 +32,24 @@ pub enum SensorEvent {
         euid: u32,
         comm: String,
         exe_path: String,
+        timestamp_ns: u64,
+    },
+    ProcessPtrace {
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        euid: u32,
+        comm: String,
+        timestamp_ns: u64,
+    },
+    NetworkConnect {
+        pid: u32,
+        ppid: u32,
+        uid: u32,
+        euid: u32,
+        comm: String,
+        dst_ip: [u8; 4],
+        dst_port: u16,
         timestamp_ns: u64,
     },
     NetworkPacket {
@@ -69,6 +93,8 @@ impl BoundedTelemetryRing {
         self.health.events_seen = self.health.events_seen.saturating_add(1);
         let ts = match &event {
             SensorEvent::ProcessExec { timestamp_ns, .. }
+            | SensorEvent::ProcessPtrace { timestamp_ns, .. }
+            | SensorEvent::NetworkConnect { timestamp_ns, .. }
             | SensorEvent::NetworkPacket { timestamp_ns, .. } => *timestamp_ns,
             SensorEvent::TelemetryGap { .. } => 0,
         };

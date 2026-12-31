@@ -14,11 +14,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88
         with:
           components: rustfmt, clippy
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang libbpf-dev
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check deployment assets
         run: |
           bash -n scripts/install.sh
+          bash -n packaging/systemd/shield-agent-start
+          shellcheck scripts/install.sh packaging/systemd/shield-agent-start
           scripts/install.sh --help >/dev/null
           docker compose config >/dev/null
       - name: Clippy (strict)

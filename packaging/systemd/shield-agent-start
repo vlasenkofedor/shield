@@ -1,79 +1,78 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Exit code 78 (EX_CONFIG) prevents systemd from crash-looping on missing
-# configuration or incomplete enrollment (paired with RestartPreventExitStatus=78).
+readonly CONFIG=/etc/shield-agent/agent.env
 readonly EX_CONFIG=78
-readonly SHIELD_BIN="${SHIELD_BIN:-/usr/local/bin/shield-cli}"
 
-config_err() {
-  printf 'shield-agent: configuration error: %s\n' "$*" >&2
+fail_config() {
+  printf 'shield-agent-start: %s\n' "$*" >&2
   exit "$EX_CONFIG"
 }
 
-[[ -x "$SHIELD_BIN" ]] || config_err "shield-cli binary not executable at $SHIELD_BIN"
+[[ -r "$CONFIG" && -f "$CONFIG" && ! -L "$CONFIG" ]] || fail_config "missing or unsafe $CONFIG"
+# The installer makes this file root-owned and group-readable by shield-agent.
+# shellcheck disable=SC1090
+source "$CONFIG"
 
-[[ -n "${SHIELD_PUBLIC_KEY:-}" ]] || config_err "SHIELD_PUBLIC_KEY is not set in /etc/shield-agent/agent.env"
-[[ -r "$SHIELD_PUBLIC_KEY" ]] || config_err "SHIELD_PUBLIC_KEY is missing or unreadable: $SHIELD_PUBLIC_KEY"
+require_readable_file() {
+  local label="$1"
+  local path="$2"
+  [[ -n "$path" && -f "$path" && -r "$path" && ! -L "$path" ]] || fail_config "$label is missing, unreadable, or not a regular file: $path"
+}
 
-[[ -n "${SHIELD_BYTESCOPE_BUNDLE:-}" ]] || config_err "SHIELD_BYTESCOPE_BUNDLE is not set in /etc/shield-agent/agent.env"
-[[ -r "$SHIELD_BYTESCOPE_BUNDLE" ]] || config_err "SHIELD_BYTESCOPE_BUNDLE is missing or unreadable: $SHIELD_BYTESCOPE_BUNDLE"
+readonly public_key="${SHIELD_PUBLIC_KEY:-/etc/shield-agent/keys/prod.pub}"
+readonly bundle="${SHIELD_BYTESCOPE_BUNDLE:-/etc/shield-agent/bundles/bytescope_elf_ed25519.shld}"
+readonly watch_dir="${SHIELD_WATCH_DIR:-/var/lib/shield-agent/watch}"
+readonly out_dir="${SHIELD_OUT_DIR:-/var/lib/shield-agent/out}"
+readonly tag="${SHIELD_TAG:-linux-agent}"
+readonly interval_ms="${SHIELD_INTERVAL_MS:-1000}"
+readonly ebpf="${SHIELD_EBPF:-1}"
 
-[[ -n "${SHIELD_WATCH_DIR:-}" ]] || config_err "SHIELD_WATCH_DIR is not set"
-[[ -d "$SHIELD_WATCH_DIR" ]] || config_err "SHIELD_WATCH_DIR does not exist: $SHIELD_WATCH_DIR"
-
-[[ -n "${SHIELD_OUT_DIR:-}" ]] || config_err "SHIELD_OUT_DIR is not set"
-[[ -d "$SHIELD_OUT_DIR" && -w "$SHIELD_OUT_DIR" ]] || config_err "SHIELD_OUT_DIR does not exist or is not writable: $SHIELD_OUT_DIR"
-
-interval_ms="${SHIELD_INTERVAL_MS:-5000}"
-if [[ ! "$interval_ms" =~ ^[0-9]+$ ]] || (( interval_ms < 250 )); then
-  config_err "SHIELD_INTERVAL_MS must be an integer >= 250 (got: $interval_ms)"
+require_readable_file "public key" "$public_key"
+require_readable_file "signed ByteScope bundle" "$bundle"
+[[ -d "$watch_dir" && -r "$watch_dir" && -x "$watch_dir" ]] || fail_config "watch directory is missing or unreadable: $watch_dir"
+[[ -d "$out_dir" && -w "$out_dir" && -x "$out_dir" ]] || fail_config "output directory is missing or unwritable: $out_dir"
+if [[ ! "$interval_ms" =~ ^(0|[1-9][0-9]*)$ ]] || ((10#$interval_ms < 250)); then
+  fail_config "SHIELD_INTERVAL_MS must be an integer >= 250"
 fi
+[[ "$ebpf" == 0 || "$ebpf" == 1 ]] || fail_config "SHIELD_EBPF must be 0 or 1"
+[[ "${SHIELD_STRICT:-0}" == 0 || "${SHIELD_STRICT:-0}" == 1 ]] || \
+  fail_config "SHIELD_STRICT must be 0 or 1"
+[[ "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == 0 || "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == 1 ]] || \
+  fail_config "SHIELD_ALLOW_INSECURE_HTTP must be 0 or 1"
 
-tag="${SHIELD_TAG:-linux-agent}"
-
-args=(
-  watch
-  --key "$SHIELD_PUBLIC_KEY"
-  --live-linux
-  --cycles 0
-  --interval-ms "$interval_ms"
-  --tag "$tag"
-)
+args=(watch --key "$public_key" --live-linux --cycles 0 --interval-ms "$interval_ms" --tag "$tag" "$bundle" "$watch_dir" "$out_dir")
+if [[ "$ebpf" == 1 ]]; then
+  args+=(--ebpf)
+fi
 
 if [[ -n "${SHIELD_RULES_BUNDLE:-}" ]]; then
-  [[ -r "$SHIELD_RULES_BUNDLE" ]] || config_err "SHIELD_RULES_BUNDLE is missing or unreadable: $SHIELD_RULES_BUNDLE"
+  require_readable_file "signed rules bundle" "$SHIELD_RULES_BUNDLE"
   args+=(--rules "$SHIELD_RULES_BUNDLE")
 fi
-
 if [[ -n "${SHIELD_ALLOWLIST:-}" ]]; then
-  [[ -r "$SHIELD_ALLOWLIST" ]] || config_err "SHIELD_ALLOWLIST is missing or unreadable: $SHIELD_ALLOWLIST"
+  require_readable_file "allowlist" "$SHIELD_ALLOWLIST"
   args+=(--allowlist "$SHIELD_ALLOWLIST")
 fi
-
 if [[ -n "${SHIELD_TAIL_LOG:-}" ]]; then
-  [[ -r "$SHIELD_TAIL_LOG" ]] || config_err "SHIELD_TAIL_LOG is missing or unreadable: $SHIELD_TAIL_LOG"
+  [[ -r "$SHIELD_TAIL_LOG" && -f "$SHIELD_TAIL_LOG" ]] || fail_config "tail log is missing or unreadable: $SHIELD_TAIL_LOG"
   args+=(--tail-log "$SHIELD_TAIL_LOG")
 fi
-
+if [[ -n "${SHIELD_QUARANTINE_DIR:-}" ]]; then
+  args+=(--quarantine-dir "$SHIELD_QUARANTINE_DIR" --strict)
+elif [[ "${SHIELD_STRICT:-0}" == 1 ]]; then
+  args+=(--strict)
+fi
 if [[ -n "${SHIELD_SHIP_TO:-}" ]]; then
-  [[ -n "${SHIELD_NODE_KEYS_DIR:-}" ]] || config_err "SHIELD_SHIP_TO is set, but SHIELD_NODE_KEYS_DIR is empty (complete enrollment first)"
-  seed_file="${SHIELD_NODE_KEYS_DIR}/node.ed25519.seed"
-  [[ -r "$seed_file" ]] || config_err "enrollment seed missing or unreadable: $seed_file (run shield-cli enroll first)"
-  seed_mode="$(stat -c '%a' "$seed_file" 2>/dev/null || true)"
-  if [[ "$seed_mode" != "600" && "$seed_mode" != "400" ]]; then
-    config_err "enrollment seed must have 0600 permissions (got ${seed_mode:-unknown}): $seed_file"
-  fi
-  args+=(--ship-to "$SHIELD_SHIP_TO" --node-keys "$SHIELD_NODE_KEYS_DIR")
-  if [[ "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == "1" ]]; then
+  readonly node_keys_dir="${SHIELD_NODE_KEYS_DIR:-/var/lib/shield-agent/node_keys}"
+  readonly node_seed="$node_keys_dir/node.ed25519.seed"
+  [[ -d "$node_keys_dir" && -f "$node_seed" && -r "$node_seed" && ! -L "$node_seed" ]] || \
+    fail_config "Hub shipping requires enrolled $node_seed"
+  [[ "$(stat -c '%a' "$node_seed")" == 600 ]] || fail_config "$node_seed must have mode 0600"
+  args+=(--ship-to "$SHIELD_SHIP_TO" --node-keys "$node_keys_dir")
+  if [[ "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == 1 ]]; then
     args+=(--allow-insecure-http)
   fi
 fi
 
-args+=(
-  "$SHIELD_BYTESCOPE_BUNDLE"
-  "$SHIELD_WATCH_DIR"
-  "$SHIELD_OUT_DIR"
-)
-
-exec "$SHIELD_BIN" "${args[@]}"
+exec /usr/local/bin/shield-cli "${args[@]}"

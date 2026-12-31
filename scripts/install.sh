@@ -215,3 +215,4 @@ printf '  1. Place your Ed25519 public key in %s/keys/ (0640 root:shield-agent)\
 printf '  2. Place your signed ByteScope (and optional rules) .shld bundle in %s/bundles/\n' "$AGENT_CONFIG_DIR"
 printf '  3. (Optional Hub shipping) Enroll as shield-agent into %s/node_keys (creates 0600 node.ed25519.seed)\n' "$AGENT_STATE_DIR"
 printf '  4. Review %s/agent.env, then run: sudo systemctl enable --now %s\n' "$AGENT_CONFIG_DIR" "$AGENT_SERVICE_NAME"
+printf '     SHIELD_EBPF=1 requires Linux 5.8+, kernel BTF, CAP_BPF, and CAP_PERFMON; set SHIELD_EBPF=0 for polling-only mode.\n'

@@ -24,7 +24,7 @@ The `shield-cli` combines parsers and analysis paths for network data, Linux hos
 flowchart LR
   subgraph Inputs["📡 Telemetry & Artifacts"]
     NET["pcap / Zeek TSV / JSONL"]
-    HOST["Linux auditd / /proc / /proc/net/tcp (CO-RE eBPF source included)"]
+    HOST["Linux eBPF tracepoints + auditd /proc snapshots"]
     BIN["ELF / PE / Mach-O Binaries"]
   end
 
@@ -99,7 +99,7 @@ SHIELD-Prime has not been validated for OT/ICS production environments. Consider
 | **⚡ Core Routing & State** | `shield-core` | `256B` SoA Entity Passport (`Score-Before-Update`), `Slow State` quarantine, `EsdrRouter`, L3 `XorSieve` (`Xor8`) |
 | **📜 Multi-Syntax Rules** | `shield-rules` | Built-in `Tier0RuleEngine` + `SHRL v2` compiler: **YARA** (`wide`, `nocase`, `??` wildcards, `/regex/i`), **Suricata** (`content`, `|hex|`, `nocase`, `pcre`), **Sigma** (`|re`, `|startswith`, `|endswith`, `|contains`) |
 | **📡 Stream Ingest** | `shield-ingest` | No-external-crate `libpcap`, `Zeek TSV`, and `JSONL` flow parsers mapped to `UState` feature vectors |
-| **🐧 Linux Sensors** | `shield-sensors-linux` | `BoundedTelemetryRing`, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET` decoder, companion CO-RE eBPF C source (`ebpf/shield_probe.bpf.c`) |
+| **🐧 Linux Sensors** | `shield-sensors-linux` | `BoundedTelemetryRing`, active Aya CO-RE loader, exec/ptrace/IPv4 connect tracepoints, explicit eBPF telemetry-gap events, `auditd`, `/proc`, and `AF_PACKET` decoder |
 | **🧠 Neural Core** | `shield-ustate` | `Goose-µCell v3` (`138.8 KiB`), `Goose Core v5` (`1.34 MiB`, `INT8`), `Benign Novelty AE` |
 | **🔬 Binary Inspector** | `shield-bytescope` | `ELF32/64`, `PE32+`, `Mach-O64/Fat` parser, `INT8` classifier, `localize_hotspots` sliding-window scanner |
 | **🔐 Crypto & Bundles** | `shield-bundle` | FIPS 180-4 `SHA-256`/`SHA-512`, RFC 8032 `Ed25519` (`Bundle<Unverified> -> Bundle<Verified>`), atomic `SlotRegistry` A/B rollback |
@@ -200,8 +200,8 @@ The following are project-defined test scenarios, not real-world attack coverage
 
 ## 🧪 Test Suite, 10k Fuzzing & Linux Verification
 
-### Workspace Test & Deterministic Fuzzing Matrix (`35 / 35 PASS`)
-Every crate is verified in CI (`Debian 12`, `Debian 13`, `Ubuntu 24.04`) with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo doc --workspace --no-deps --locked`, and `cargo test --release --workspace --locked` (**`35 passed, 0 failed`**):
+### Workspace Test & Deterministic Fuzzing Matrix
+CI runs `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo doc --workspace --no-deps --locked`, and `cargo test --release --workspace --locked`; the release binary runtime smoke matrix covers `Debian 12`, `Debian 13`, and `Ubuntu 24.04`:
 
 | Suite | Tests | Scope & Test Counts |
 | :--- | :---: | :--- |
@@ -257,8 +257,8 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Explicit Trust Root (`--key` Required):** Production binaries contain **no** embedded default signing or verification keys. Always generate your own Ed25519 keypair via `shield-cli keygen` (`0600` seed) and pass `--key <pub.hex>` explicitly.
 - **Runtime & Deployment Scope Notes:**
   - `shield-hub.service` runs the long-lived Hub daemon via `shield-cli hub` (user `shield`, bound to `127.0.0.1:8787`).
-  - `shield-agent.service` runs the long-lived Linux live sensor (`shield-cli watch --live-linux --cycles 0` via `/usr/local/libexec/shield-agent-start`, user `shield-agent`), which currently uses periodic user-space polling (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs).
-  - Companion CO-RE eBPF C source (`crates/shield-sensors-linux/ebpf/shield_probe.bpf.c`) is included in the repository, but `shield-cli` does not auto-load it and does not read its ring buffer. Installing `shield-agent.service` manages the existing user-space polling process via systemd; it does not enable eBPF, prevent all attacks, or certify the product.
+  - `shield-agent.service` runs the long-lived Linux live sensor through `/usr/local/libexec/shield-agent-start`. By default it enables the CO-RE eBPF loader for process exec, ptrace syscall, and IPv4 connect-attempt tracepoints, and keeps polling `/proc`, `/proc/net/tcp`, hot directories, and readable logs for snapshots and signals without eBPF equivalents.
+  - eBPF startup requires Linux 5.8+, readable kernel BTF at `/sys/kernel/btf/vmlinux`, ring-buffer and tracepoint support, and `CAP_BPF` + `CAP_PERFMON` (or root for a manual run). `SHIELD_EBPF=0` selects polling-only mode. Missing BTF or permissions with eBPF enabled is a visible startup error. The sensor provides telemetry and does not guarantee prevention.
   - Agent ingest authentication uses `Ed25519` + `timestamp` + anti-replay `nonce` with verified `X-Shield-Node-Id` body binding; `PQ-WOTS+` public roots are pinned at enrollment as an experimental primitive (not full NIST FIPS 205 SLH-DSA).
   - SIMD NEON intrinsics accelerate `aarch64` builds (`Apple M4 Max` microbenchmark table above); `x86_64` builds use portable scalar loops (see the Linux `x86_64` verification table above).
 
@@ -285,7 +285,8 @@ cat ./hub_data/bootstrap.secret
   --rules ./unified_rules.shld \
   ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
 ```
-- **`--live-linux`** (typically run long-lived with `--cycles 0`) performs periodic user-space polling for process launches (`/proc`, skipping kernel `kworker` threads), new `LISTEN` and external `ESTABLISHED` TCP sockets (`/proc/net/tcp`), hot drop directories (`/tmp`, `/dev/shm`), and readable system logs (`/var/log/auth.log`, `/var/log/audit/audit.log`, or `--tail-log <path>`), signed with `Ed25519 + ts + nonce` alongside periodic host health heartbeats (`ONLINE` <= 90s / `STALE` 91–180s / `OFFLINE` > 180s). It does not load the repository's eBPF C source or read an eBPF ring buffer.
+- **`--live-linux`** (typically run long-lived with `--cycles 0`) performs periodic user-space polling for process/socket snapshots, hot drop directories (`/tmp`, `/dev/shm`), and readable system logs (`/var/log/auth.log`, `/var/log/audit/audit.log`, or `--tail-log <path>`). Polling complements eBPF and remains available on kernels without BTF.
+- **`--ebpf`** (requires `--live-linux`) loads the embedded CO-RE object and attaches to process exec, ptrace syscall, and IPv4 connect-attempt tracepoints. It requires Linux 5.8+, kernel BTF, and `CAP_BPF` + `CAP_PERFMON` or root. Startup fails visibly when prerequisites are unavailable; there is no silent fallback. Ring-buffer or userspace queue drops are reported as telemetry gaps.
 
 ### 2. Configuring Active Blocking & Quarantine (`--strict`)
 
@@ -329,7 +330,8 @@ Run `shield-cli --help` or `shield-cli --version` for global usage and build tar
 | `--ws <ip:port>` | off | Starts the offline HTTP + WebSocket dashboard, Prometheus `/metrics`, and `/api/state` JSON endpoint on `<ip:port>` (e.g. `127.0.0.1:8787`). |
 | `--tls-terminated` | off | Required when binding `--ws` to a non-loopback address (`0.0.0.0:8787`); asserts a TLS-terminating reverse proxy sits in front and enables `Secure` cookies. |
 | `--allow-insecure-http` | off | Explicit opt-in to allow plaintext HTTP `--ship-to` to a non-loopback Hub (not recommended outside trusted isolated LANs; prefer SSH tunnel or VPN/TLS). |
-| `--live-linux` | off | Enables periodic user-space polling of Linux host signals: `/proc` process launches (filters kernel `kworker` threads), `/proc/net/tcp` `LISTEN` & external `ESTABLISHED` sockets, hot drop directories (`/tmp`, `/dev/shm`), and readable `/var/log/auth.log` + `/var/log/audit/audit.log`. Does not load eBPF or read an eBPF ring buffer. |
+| `--live-linux` | off | Enables periodic user-space polling of Linux host signals: `/proc` process/socket snapshots, `/tmp`, `/dev/shm`, and readable logs. Required by `--ebpf`. |
+| `--ebpf` | off | Loads the embedded Aya CO-RE eBPF object and attaches exec, ptrace, and IPv4 connect-attempt tracepoints. Requires Linux 5.8+, kernel BTF, ring-buffer/tracepoint support, and `CAP_BPF` + `CAP_PERFMON` or root. Failure is explicit; this flag never falls back silently. |
 | `--tail-log <path>` | none | Tails an additional custom log file in real time (requires `--live-linux`), running `RulePack` + `auditd` + SSH/sudo pattern detection on newly appended lines. |
 | `--ship-to <host:port>` | off | Pushes signed telemetry (`{"kind":"metrics"}` heartbeats every cycle, even with `0` incidents) and live incidents (`{"kind":"incident"}`) to a remote Hub or `watch --auth` collector via `POST /api/ingest`. |
 | `--node-keys <dir>` | none | Directory containing the node's enrolled `node.ed25519.seed` (`0600`) and `node.pq_wots.root` generated by `shield-cli enroll`. Signs every outbound request with `Ed25519(ts || nonce || body)`. |
@@ -439,7 +441,7 @@ Then run Steps 4 and 5 identically via `ssh -J ops@bastion.corp.local ops@10.20.
 - **Requirements:** `root` / `sudo`, `systemd`, `curl`.
 - **Scope:** `scripts/install.sh` supports two separate roles:
   - `--role hub` installs and starts **`shield-hub.service`** (`shield-cli hub`, user `shield`, loopback `127.0.0.1:8787`, dashboard & ingest collector).
-  - `--role agent` installs **`shield-agent.service`** (`shield-cli watch --live-linux --cycles 0`, user `shield-agent`), its wrapper `/usr/local/libexec/shield-agent-start`, and the config template `/etc/shield-agent/agent.env` **without enabling or starting the service**. Keys, signed bundles, and optional Hub enrollment must be provisioned before starting the agent.
+  - `--role agent` installs **`shield-agent.service`** (`shield-cli watch --live-linux --ebpf --cycles 0` by default, user `shield-agent`), its wrapper `/usr/local/libexec/shield-agent-start`, and the config template `/etc/shield-agent/agent.env` **without enabling or starting the service**. Keys, signed bundles, and optional Hub enrollment must be provisioned before starting the agent.
 
 **Install the latest release:**
 ```bash
@@ -503,7 +505,14 @@ sudo -u shield-agent /usr/local/bin/shield-cli enroll \
 ```
 
 **Step 4 — Review `/etc/shield-agent/agent.env` and start the service:**
-Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). By default, `--strict` and quarantine are **disabled**. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
+Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). `SHIELD_EBPF=1` is the default; set it to `0` for polling-only operation. By default, `--strict` and quarantine are **disabled**. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
+
+Before enabling the service, check that the kernel can load and receive eBPF events:
+```bash
+sudo /usr/local/bin/shield-cli ebpf-check
+```
+The check attaches the three tracepoints, starts `/bin/true`, makes one IPv4 connect attempt to `127.0.0.1:9`, and requires the exec and connect events to arrive. It does not need a model bundle and detaches the probes on exit.
+
 ```bash
 sudo systemctl enable --now shield-agent.service
 ```
@@ -516,17 +525,20 @@ sudo journalctl -u shield-agent.service -f
 ```
 
 **Operational scope and privilege notes:**
-- `shield-agent.service` runs `shield-cli watch --live-linux --cycles 0` using **periodic user-space polling** (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs). Companion eBPF C source exists in the repository (`crates/shield-sensors-linux/ebpf/shield_probe.bpf.c`), but `shield-cli` does **not** load it automatically and does not read its ring buffer.
-- The unit runs as the unprivileged `shield-agent` user with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `UMask=0077`, and `ReadWritePaths=/var/lib/shield-agent/out` (deliberately omitting `PrivateTmp=yes` and `ProtectProc=invisible` so `/proc`, `/tmp`, and `/dev/shm` remain observable).
+- With `SHIELD_EBPF=1`, the agent loads an embedded CO-RE object, attaches `sched_process_exec`, `sys_enter_ptrace`, and `sys_enter_connect`, and drains a bounded ring buffer on a reader thread. Ring-buffer and userspace queue drops become explicit telemetry-gap incidents. The connect probe records IPv4 syscall attempts and destination metadata; it does not inspect packet payloads or report the connect result.
+- Polling remains active for process/socket snapshots, `/tmp` and `/dev/shm` file changes, and readable logs. Set `SHIELD_EBPF=0` for polling-only mode when the kernel has no BTF, tracepoints, or required capabilities.
+- The unit runs as the unprivileged `shield-agent` user with only `CAP_BPF` and `CAP_PERFMON` in its capability set, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `UMask=0077`, and `ReadWritePaths=/var/lib/shield-agent/out` (deliberately omitting `PrivateTmp=yes` and `ProtectProc=invisible` so `/proc`, `/tmp`, and `/dev/shm` remain observable). It sets a 16 MiB `LimitMEMLOCK` for the ring buffer.
 - Because `shield-agent` is unprivileged, Linux restricts reading `/proc/<pid>/exe` of other users' processes and reading `/var/log/audit/audit.log`; to allow reading `/var/log/auth.log` on Debian/Ubuntu, add the service user to the `adm` group (`sudo usermod -aG adm shield-agent && sudo systemctl restart shield-agent.service`).
-- Installing this systemd unit does not enable eBPF, guarantee prevention of all attacks, or provide regulatory/FIPS certification.
+- With `SHIELD_EBPF=1`, this systemd unit enables the eBPF loader. This does not guarantee prevention of all attacks, or provide regulatory/FIPS certification.
 
 ### Build & Run from Source
 
 > **Note:** This repository contains the open-source Rust engine, compilers, sensors, and UI. Pre-trained model weights (`.shld` / `.bin`) and training datasets are excluded from Git; generate your own Ed25519 keys and compile YARA/Sigma/Suricata rule packs locally:
 
+Linux builds compile and embed the CO-RE eBPF object. Install `clang` and `libbpf-dev` before building on Linux (Debian/Ubuntu: `sudo apt-get install clang libbpf-dev`). Non-Linux builds omit the Linux loader.
+
 ```bash
-# 1. Build & run the full workspace test suite (35 tests, Rust 1.88+)
+# 1. Build & run the full workspace test suite (Rust 1.88+)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --release --workspace --locked
 cargo build --release -p shield-cli

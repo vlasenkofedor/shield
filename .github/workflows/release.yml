@@ -30,6 +30,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88
         with:
           targets: ${{ matrix.target }}
+      - name: Install eBPF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y clang libbpf-dev
       - name: Test on native Linux architecture
         run: cargo test --release --workspace --locked
       - name: Build release binary
