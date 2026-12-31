@@ -1971,6 +1971,8 @@ fn cmd_watch(args: &[String]) {
 
     loop {
         cycle += 1;
+        let t_cycle = Instant::now();
+        let scanned_before = total_scanned;
         for wdir in &watch_dirs {
         if let Ok(entries) = fs::read_dir(wdir) {
             let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
@@ -2192,13 +2194,25 @@ fn cmd_watch(args: &[String]) {
         noisy.sort_by_key(|a| std::cmp::Reverse(a.1));
         noisy.truncate(5);
 
+        let cycle_us = t_cycle.elapsed().as_secs_f64() * 1_000_000.0;
+        lat_samples.push(cycle_us);
+        while lat_samples.len() > 16 {
+            lat_samples.remove(0);
+        }
+        let cycle_scanned = total_scanned.saturating_sub(scanned_before);
+        let interval_s = (interval_ms as f64 / 1000.0).max(0.1);
         let elapsed_s = start_all.elapsed().as_secs_f64().max(0.001);
+        let live_eps = if cycle_scanned > 0 {
+            (cycle_scanned as f64) / interval_s
+        } else {
+            (total_scanned as f64) / elapsed_s
+        };
         let mut snap = MetricsSnapshot {
             host_id: identity.host_id.clone(),
             hostname: identity.hostname.clone(),
             env_tag: identity.env_tag.clone(),
             events_processed: total_scanned,
-            events_per_sec: (total_scanned as f64) / elapsed_s,
+            events_per_sec: live_eps,
             suppressed_allowlist: allowlist.suppressed_count,
             top_noisy_rules: noisy,
             ..MetricsSnapshot::default()
