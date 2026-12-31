@@ -160,6 +160,48 @@ pub fn parse_proc_stat(line: &str) -> Option<(u32, String, u32)> {
     Some((pid, comm, ppid))
 }
 
+/// Decoded IPv4 TCP socket row from Linux `/proc/net/tcp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TcpSocketEntry {
+    pub local_ip: [u8; 4],
+    pub local_port: u16,
+    pub remote_ip: [u8; 4],
+    pub remote_port: u16,
+    /// Linux TCP state (`0x01` = ESTABLISHED, `0x0A` = LISTEN).
+    pub state: u8,
+}
+
+/// Parses a single row of `/proc/net/tcp` into a [`TcpSocketEntry`].
+#[must_use]
+pub fn parse_proc_net_tcp_line(line: &str) -> Option<TcpSocketEntry> {
+    let cols: Vec<&str> = line.split_whitespace().collect();
+    if cols.len() < 4 || cols[0] == "sl" {
+        return None;
+    }
+    let (local_ip, local_port) = parse_proc_ipv4_port(cols[1])?;
+    let (remote_ip, remote_port) = parse_proc_ipv4_port(cols[2])?;
+    let state = u8::from_str_radix(cols[3], 16).ok()?;
+    Some(TcpSocketEntry {
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
+        state,
+    })
+}
+
+fn parse_proc_ipv4_port(tok: &str) -> Option<([u8; 4], u16)> {
+    let (ip_hex, port_hex) = tok.split_once(':')?;
+    if ip_hex.len() != 8 {
+        return None;
+    }
+    let raw = u32::from_str_radix(ip_hex, 16).ok()?;
+    // /proc/net/tcp stores IPv4 in host byte order (little-endian on x86_64/arm64)
+    let ip = raw.to_le_bytes();
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    Some((ip, port))
+}
+
 /// Decodes an Ethernet + IPv4 frame (as delivered by Linux `AF_PACKET`) into a [`SensorEvent::NetworkPacket`].
 #[must_use]
 pub fn decode_af_packet_frame(frame: &[u8], timestamp_ns: u64) -> Option<SensorEvent> {
@@ -302,6 +344,14 @@ mod tests {
         // Short/non-IPv4 AF_PACKET rejected
         assert!(decode_af_packet_frame(&[0u8; 10], 1).is_none());
         assert!(parse_proc_stat("malformed line").is_none());
+
+        // /proc/net/tcp parsing
+        let tcp_row = "   0: 0100007F:2253 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1002 0 12345";
+        let sock = parse_proc_net_tcp_line(tcp_row).unwrap();
+        assert_eq!(sock.local_ip, [127, 0, 0, 1]);
+        assert_eq!(sock.local_port, 0x2253);
+        assert_eq!(sock.state, 0x0A);
+        assert!(parse_proc_net_tcp_line("  sl  local_address rem_address   st").is_none());
     }
 
     #[test]

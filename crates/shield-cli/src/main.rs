@@ -26,7 +26,10 @@ use shield_rules::compiler::RulePack;
 use shield_rules::{
     tcp_flags, HostEventObservation, HostOp, NetworkFlowObservation, Tier0RuleEngine,
 };
-use shield_sensors_linux::{parse_audit_syscall_line, BoundedTelemetryRing, SensorEvent};
+use shield_sensors_linux::{
+    parse_audit_syscall_line, parse_proc_net_tcp_line, parse_proc_stat, BoundedTelemetryRing,
+    SensorEvent, TcpSocketEntry,
+};
 use shield_ustate::{BenignNoveltyEngine, EntityRuntimeState, GooseMuStateEngine};
 
 /// Development Ed25519 seed for local offline signing; production air-gapped hosts embed only the 32B public key.
@@ -1452,6 +1455,436 @@ fn post_json_to_hub(addr: &str, node_id: &str, node_seed: Option<&[u8; 32]>, jso
     }
 }
 
+struct LiveLinuxState {
+    seen_pids: std::collections::HashSet<(u32, String)>,
+    seen_sockets: std::collections::HashSet<TcpSocketEntry>,
+    log_offsets: std::collections::HashMap<String, u64>,
+    initialized: bool,
+    tier0: Tier0RuleEngine,
+}
+
+impl LiveLinuxState {
+    fn new(extra_log: Option<&str>) -> Self {
+        let mut log_offsets = std::collections::HashMap::new();
+        for p in ["/var/log/auth.log", "/var/log/audit/audit.log"] {
+            if let Ok(md) = fs::metadata(p) {
+                if fs::File::open(p).is_ok() {
+                    log_offsets.insert(p.to_string(), md.len());
+                }
+            }
+        }
+        if let Some(p) = extra_log {
+            if let Ok(md) = fs::metadata(p) {
+                log_offsets.insert(p.to_string(), md.len());
+            } else {
+                log_offsets.insert(p.to_string(), 0);
+            }
+        }
+        Self {
+            seen_pids: std::collections::HashSet::new(),
+            seen_sockets: std::collections::HashSet::new(),
+            log_offsets,
+            initialized: false,
+            tier0: Tier0RuleEngine::default(),
+        }
+    }
+}
+
+fn sanitize_telemetry_str(s: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max_len));
+    for ch in s.chars() {
+        if out.len() >= max_len {
+            break;
+        }
+        match ch {
+            '"' => out.push('\''),
+            '\\' => out.push('/'),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn parse_proc_uid_euid(pid: u32) -> (u32, u32) {
+    if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/status")) {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut it = rest.split_whitespace();
+                let uid = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                let euid = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(uid);
+                return (uid, euid);
+            }
+        }
+    }
+    (0, 0)
+}
+
+fn fmt_ipv4(ip: [u8; 4]) -> String {
+    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+}
+
+fn is_suspicious_port(port: u16) -> bool {
+    matches!(port, 4444 | 1337 | 6667 | 6697 | 9001 | 31337 | 5555 | 12345)
+}
+
+fn poll_live_linux_events(
+    state: &mut LiveLinuxState,
+    identity: &NodeIdentity,
+    ext_rules: Option<&RulePack>,
+    rule_counts: &mut std::collections::HashMap<String, u64>,
+    allowlist: &mut Allowlist,
+    seq_start: usize,
+) -> Vec<EvidenceBundle> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut out: Vec<EvidenceBundle> = Vec::new();
+    let mut seq = seq_start;
+    let mut info_emitted = 0usize;
+    const MAX_INFO_PER_CYCLE: usize = 10;
+
+    // 1. Live /proc process scan
+    let mut current_pids: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+    let mut pid_comm_map: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mut parsed_procs: Vec<(u32, String, u32)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let fname = e.file_name();
+            let Some(name_str) = fname.to_str() else { continue };
+            if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(stat) = fs::read_to_string(e.path().join("stat")) {
+                if let Some((pid, comm, ppid)) = parse_proc_stat(&stat) {
+                    pid_comm_map.insert(pid, comm.clone());
+                    current_pids.insert((pid, comm.clone()));
+                    parsed_procs.push((pid, comm, ppid));
+                }
+            }
+        }
+    }
+
+    let mut t0_hits = Vec::new();
+    for (pid, comm, ppid) in &parsed_procs {
+        // Skip Linux kernel threads (kthreadd / kworker/*) to keep live telemetry focused on user-space
+        if *pid == 2 || *ppid == 2 {
+            continue;
+        }
+        let key = (*pid, comm.clone());
+        let is_new = !state.seen_pids.contains(&key);
+        if state.initialized && !is_new {
+            continue;
+        }
+        let exe_path = fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let cmdline_raw = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|b| {
+                let s: Vec<u8> = b.into_iter().map(|c| if c == 0 { b' ' } else { c }).collect();
+                String::from_utf8_lossy(&s).into_owned()
+            })
+            .unwrap_or_default();
+        let cmdline = sanitize_telemetry_str(&cmdline_raw, 140);
+        let exe_clean = sanitize_telemetry_str(&exe_path, 120);
+        let parent_comm = pid_comm_map.get(ppid).map_or("unknown", String::as_str);
+        let (uid, euid) = parse_proc_uid_euid(*pid);
+        let in_container = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .map(|c| c.contains("docker") || c.contains("kubepods") || c.contains("containerd"))
+            .unwrap_or(false);
+
+        t0_hits.clear();
+        state.tier0.evaluate_host(
+            &HostEventObservation {
+                op: HostOp::Execve,
+                comm,
+                parent_comm,
+                exe_path: &exe_clean,
+                target_path: "",
+                prev_uid: uid,
+                new_euid: euid,
+                in_container,
+            },
+            &mut t0_hits,
+        );
+
+        let mut ext_hits = Vec::new();
+        if let Some(pack) = ext_rules {
+            let probe_line = format!("comm={comm} exe={exe_clean} cmd={cmdline}");
+            pack.scan_log_line(&probe_line, &mut ext_hits);
+            ext_hits.retain(|h| {
+                *rule_counts.entry(h.rule_id.clone()).or_insert(0) += 1;
+                !allowlist.check_rule(&h.rule_id)
+            });
+        }
+
+        let tmp_exec = exe_clean.starts_with("/tmp/")
+            || exe_clean.starts_with("/dev/shm/")
+            || exe_clean.starts_with("/var/tmp/")
+            || exe_clean.contains("(deleted)");
+        let priv_jump = uid != 0 && euid == 0;
+
+        let sev = if t0_hits.iter().any(|h| matches!(h.severity, shield_rules::RuleSeverity::Critical))
+            || ext_hits.iter().any(|h| h.severity >= 4)
+            || exe_clean.starts_with("/dev/shm/")
+        {
+            Severity::Critical
+        } else if !t0_hits.is_empty() || !ext_hits.is_empty() || tmp_exec {
+            Severity::High
+        } else if priv_jump {
+            Severity::Medium
+        } else {
+            Severity::Info
+        };
+
+        // On initial baseline cycle, only emit suspicious processes (avoid flooding 500+ existing PIDs)
+        if !state.initialized && sev == Severity::Info {
+            continue;
+        }
+        if sev == Severity::Info {
+            if info_emitted >= MAX_INFO_PER_CYCLE {
+                continue;
+            }
+            info_emitted += 1;
+        }
+
+        let mut mitre_tags = vec!["LIVE:PROC".to_string()];
+        for h in &t0_hits {
+            if !mitre_tags.iter().any(|t| t == h.mitre_technique) {
+                mitre_tags.push(h.mitre_technique.to_string());
+            }
+        }
+        for h in &ext_hits {
+            if !h.mitre.is_empty() && !mitre_tags.iter().any(|t| t == &h.mitre) {
+                mitre_tags.push(h.mitre.clone());
+            }
+        }
+        if tmp_exec && !mitre_tags.iter().any(|t| t == "T1059") {
+            mitre_tags.push("T1059".to_string());
+        }
+        let conf = match sev {
+            Severity::Critical => 0.95,
+            Severity::High => 0.84,
+            Severity::Medium => 0.58,
+            Severity::Low => 0.25,
+            Severity::Info => 0.05,
+        };
+        seq += 1;
+        out.push(EvidenceBundle {
+            incident_id: format!("SHLD-{}-{}", identity.host_id, seq),
+            model_version: "live-linux-proc".to_string(),
+            schema_version: SUPPORTED_SCHEMA.to_string(),
+            severity: sev,
+            confidence: conf,
+            novelty: if sev == Severity::Info { 0.12 } else { 0.72 },
+            evidence_quality: 1.0,
+            priority: conf,
+            telemetry_gap: false,
+            graph_truncated: false,
+            mitre_tags,
+            event_ids: vec![format!("pid:{pid}")],
+            artifact_offset: None,
+            summary: format!(
+                "[{} | {}] [PROC] pid={} ppid={} uid={}/{} comm={} parent={} exe={} cmd={}",
+                identity.hostname,
+                identity.env_tag,
+                pid,
+                ppid,
+                uid,
+                euid,
+                sanitize_telemetry_str(comm, 40),
+                sanitize_telemetry_str(parent_comm, 40),
+                if exe_clean.is_empty() { "n/a" } else { &exe_clean },
+                if cmdline.is_empty() { comm } else { &cmdline }
+            ),
+        });
+    }
+
+    // 2. Live /proc/net/tcp socket monitor (LISTEN + non-loopback ESTABLISHED)
+    let mut current_sockets: std::collections::HashSet<TcpSocketEntry> = std::collections::HashSet::new();
+    if let Ok(text) = fs::read_to_string("/proc/net/tcp") {
+        for line in text.lines() {
+            let Some(sock) = parse_proc_net_tcp_line(line) else { continue };
+            if sock.state != 0x01 && sock.state != 0x0A {
+                continue;
+            }
+            if sock.state == 0x01 && sock.remote_ip[0] == 127 {
+                continue;
+            }
+            current_sockets.insert(sock);
+            let is_new = !state.seen_sockets.contains(&sock);
+            let susp = is_suspicious_port(sock.remote_port) || is_suspicious_port(sock.local_port);
+            if !state.initialized && !susp {
+                continue;
+            }
+            if state.initialized && !is_new {
+                continue;
+            }
+            let sev = if susp { Severity::High } else { Severity::Info };
+            if sev == Severity::Info {
+                if info_emitted >= MAX_INFO_PER_CYCLE {
+                    continue;
+                }
+                info_emitted += 1;
+            }
+            let kind_lbl = if sock.state == 0x0A { "NET LISTEN" } else { "NET ESTAB" };
+            let mut mitre_tags = vec!["LIVE:NET".to_string()];
+            if susp {
+                mitre_tags.push("T1571".to_string());
+            }
+            seq += 1;
+            out.push(EvidenceBundle {
+                incident_id: format!("SHLD-{}-{}", identity.host_id, seq),
+                model_version: "live-linux-net".to_string(),
+                schema_version: SUPPORTED_SCHEMA.to_string(),
+                severity: sev,
+                confidence: if susp { 0.86 } else { 0.04 },
+                novelty: if susp { 0.78 } else { 0.15 },
+                evidence_quality: 1.0,
+                priority: if susp { 0.86 } else { 0.04 },
+                telemetry_gap: false,
+                graph_truncated: false,
+                mitre_tags,
+                event_ids: vec![format!("tcp:{}:{}", sock.local_port, sock.remote_port)],
+                artifact_offset: None,
+                summary: format!(
+                    "[{} | {}] [{}] local={}:{} -> remote={}:{}",
+                    identity.hostname,
+                    identity.env_tag,
+                    kind_lbl,
+                    fmt_ipv4(sock.local_ip),
+                    sock.local_port,
+                    fmt_ipv4(sock.remote_ip),
+                    sock.remote_port
+                ),
+            });
+        }
+    }
+
+    // 3. Live log tailer (/var/log/auth.log, /var/log/audit/audit.log, or --tail-log)
+    let log_paths: Vec<String> = state.log_offsets.keys().cloned().collect();
+    for path in log_paths {
+        let Ok(mut f) = fs::File::open(&path) else { continue };
+        let Ok(md) = f.metadata() else { continue };
+        let len = md.len();
+        let prev = *state.log_offsets.get(&path).unwrap_or(&0);
+        let start = if len < prev { 0 } else { prev };
+        if len <= start {
+            continue;
+        }
+        let to_read = (len - start).min(64 * 1024) as usize;
+        if f.seek(SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut buf = vec![0u8; to_read];
+        let Ok(n) = f.read(&mut buf) else { continue };
+        state.log_offsets.insert(path.clone(), start + n as u64);
+        let chunk = String::from_utf8_lossy(&buf[..n]);
+        for line in chunk.lines() {
+            let mut ext_hits = Vec::new();
+            if let Some(pack) = ext_rules {
+                pack.scan_log_line(line, &mut ext_hits);
+                ext_hits.retain(|h| {
+                    *rule_counts.entry(h.rule_id.clone()).or_insert(0) += 1;
+                    !allowlist.check_rule(&h.rule_id)
+                });
+            }
+            let auth_fail = line.contains("Failed password") || line.contains("Invalid user") || line.contains("authentication failure");
+            let auth_ok = line.contains("Accepted publickey") || line.contains("Accepted password") || line.contains("sudo:");
+            let audit_exec = parse_audit_syscall_line(line).is_some();
+            if ext_hits.is_empty() && !auth_fail && !auth_ok && !audit_exec {
+                continue;
+            }
+            let sev = if ext_hits.iter().any(|h| h.severity >= 4) {
+                Severity::Critical
+            } else if !ext_hits.is_empty() {
+                Severity::High
+            } else if auth_fail {
+                Severity::Medium
+            } else {
+                Severity::Info
+            };
+            if sev == Severity::Info {
+                if info_emitted >= MAX_INFO_PER_CYCLE {
+                    continue;
+                }
+                info_emitted += 1;
+            }
+            let mut mitre_tags = vec!["LIVE:LOG".to_string()];
+            if auth_fail {
+                mitre_tags.push("T1110".to_string());
+            } else if auth_ok {
+                mitre_tags.push("T1078".to_string());
+            }
+            for h in &ext_hits {
+                if !h.mitre.is_empty() && !mitre_tags.iter().any(|t| t == &h.mitre) {
+                    mitre_tags.push(h.mitre.clone());
+                }
+            }
+            let conf = match sev {
+                Severity::Critical => 0.94,
+                Severity::High => 0.85,
+                Severity::Medium => 0.62,
+                Severity::Low => 0.25,
+                Severity::Info => 0.08,
+            };
+            seq += 1;
+            out.push(EvidenceBundle {
+                incident_id: format!("SHLD-{}-{}", identity.host_id, seq),
+                model_version: "live-linux-log".to_string(),
+                schema_version: SUPPORTED_SCHEMA.to_string(),
+                severity: sev,
+                confidence: conf,
+                novelty: if sev == Severity::Info { 0.10 } else { 0.65 },
+                evidence_quality: 1.0,
+                priority: conf,
+                telemetry_gap: false,
+                graph_truncated: false,
+                mitre_tags,
+                event_ids: vec![path.clone()],
+                artifact_offset: None,
+                summary: format!(
+                    "[{} | {}] [LOG {}] {}",
+                    identity.hostname,
+                    identity.env_tag,
+                    path,
+                    sanitize_telemetry_str(line, 180)
+                ),
+            });
+        }
+    }
+
+    if !state.initialized {
+        seq += 1;
+        out.push(EvidenceBundle {
+            incident_id: format!("SHLD-{}-{}", identity.host_id, seq),
+            model_version: "live-linux-sensor".to_string(),
+            schema_version: SUPPORTED_SCHEMA.to_string(),
+            severity: Severity::Info,
+            confidence: 0.01,
+            novelty: 0.05,
+            evidence_quality: 1.0,
+            priority: 0.01,
+            telemetry_gap: false,
+            graph_truncated: false,
+            mitre_tags: vec!["LIVE:INIT".to_string()],
+            event_ids: vec!["/proc".to_string(), "/proc/net/tcp".to_string()],
+            artifact_offset: None,
+            summary: format!(
+                "[{} | {}] Live Linux sensors active: {} processes, {} TCP sockets, {} tailed logs, hot-dirs=/tmp,/dev/shm",
+                identity.hostname,
+                identity.env_tag,
+                current_pids.len(),
+                current_sockets.len(),
+                state.log_offsets.len()
+            ),
+        });
+        state.initialized = true;
+    }
+
+    state.seen_pids = current_pids;
+    state.seen_sockets = current_sockets;
+    out
+}
+
 fn cmd_watch(args: &[String]) {
     let (opt_pk, rest) = strip_key_flag(args);
     let (opt_rules, rest) = strip_named_flag(&rest, "--rules");
@@ -1463,10 +1896,12 @@ fn cmd_watch(args: &[String]) {
     let (opt_ship, rest) = strip_named_flag(&rest, "--ship-to");
     let (opt_node_keys, rest) = strip_named_flag(&rest, "--node-keys");
     let (opt_qdir, rest) = strip_named_flag(&rest, "--quarantine-dir");
+    let (opt_tail_log, rest) = strip_named_flag(&rest, "--tail-log");
+    let (live_linux, rest) = has_flag(&rest, "--live-linux");
     let (strict, rest) = has_flag(&rest, "--strict");
     let (auth_enabled, rest) = has_flag(&rest, "--auth");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch [--auth] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch [--auth] [--live-linux] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--key <pub.hex>] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
         process::exit(2);
     }
     let node_seed = opt_node_keys
@@ -1522,17 +1957,32 @@ fn cmd_watch(args: &[String]) {
     const MAX_LEDGER_BYTES: usize = 5 * 1024 * 1024;
     const MAX_INCIDENTS_MEM: usize = 500;
     let mut total_scanned = 0u64;
+    let mut live_state = live_linux.then(|| LiveLinuxState::new(opt_tail_log.as_deref()));
+    let mut watch_dirs: Vec<String> = vec![rest[1].clone()];
+    if live_linux {
+        for hot in ["/tmp", "/dev/shm"] {
+            if std::path::Path::new(hot).is_dir() && !watch_dirs.iter().any(|d| d == hot) {
+                watch_dirs.push(hot.to_string());
+            }
+        }
+    }
     let start_all = Instant::now();
     let mut cycle = 0usize;
 
     loop {
         cycle += 1;
-        if let Ok(entries) = fs::read_dir(&rest[1]) {
+        for wdir in &watch_dirs {
+        if let Ok(entries) = fs::read_dir(wdir) {
             let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
             for p in paths {
                 if !p.is_file() {
                     continue;
+                }
+                if let Ok(md) = fs::metadata(&p) {
+                    if md.len() > 16 * 1024 * 1024 {
+                        continue;
+                    }
                 }
                 let key = p.display().to_string();
                 if !seen_files.insert(key.clone()) {
@@ -1687,6 +2137,54 @@ fn cmd_watch(args: &[String]) {
                     let _ = fs::write(out_dir.join("incidents.chain.jsonl.1"), &ledger_lines);
                     ledger_lines.clear();
                 }
+            }
+        }
+        }
+
+        if let Some(ref mut ls) = live_state {
+            let t_live = Instant::now();
+            let live_bundles = poll_live_linux_events(
+                ls,
+                &identity,
+                ext_rules.as_ref(),
+                &mut rule_counts,
+                &mut allowlist,
+                incidents.len(),
+            );
+            for bundle in live_bundles {
+                total_scanned += 1;
+                let action = policy.evaluate(&bundle);
+                let ecs = bundle.to_ecs_json();
+                let mut chain_in = Vec::with_capacity(32 + ecs.len());
+                chain_in.extend_from_slice(&prev_hash);
+                chain_in.extend_from_slice(ecs.as_bytes());
+                prev_hash = sha256(&chain_in);
+                ledger_lines.push_str(&format!(
+                    "{{\"host_id\":\"{}\",\"chain_hash\":\"{}\",\"action\":\"{:?}\",\"ecs\":{}}}\n",
+                    identity.host_id,
+                    hex_encode(&prev_hash),
+                    action,
+                    ecs
+                ));
+                if let Some(ref srv) = ws_srv {
+                    srv.broadcast(&ecs);
+                }
+                if let Some(ref hub_addr) = opt_ship {
+                    let msg = format!("{{\"kind\":\"incident\",\"host_id\":\"{}\",\"ecs\":{}}}", identity.host_id, ecs);
+                    post_json_to_hub(hub_addr, &identity.host_id, node_seed.as_ref(), &msg);
+                }
+                incidents.push((bundle, action));
+                if incidents.len() > MAX_INCIDENTS_MEM {
+                    incidents.remove(0);
+                }
+                if ledger_lines.len() > MAX_LEDGER_BYTES {
+                    let _ = fs::write(out_dir.join("incidents.chain.jsonl.1"), &ledger_lines);
+                    ledger_lines.clear();
+                }
+            }
+            lat_samples.push(t_live.elapsed().as_secs_f64() * 1_000_000.0);
+            if lat_samples.len() > 4096 {
+                lat_samples.drain(0..2048);
             }
         }
 

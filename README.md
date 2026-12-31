@@ -259,7 +259,20 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 # 3. Open the "Connect Nodes & Fleet" tab (or POST /api/nodes/invite) to create a one-time invite token
 # 4. Enroll a remote machine (generates Ed25519 + PQ-WOTS+ keys locally):
 ./target/release/shield-cli enroll --hub 10.0.1.10:8787 --token <ONE_TIME_INVITE> --tag prod-db-01 ./node_keys
+
+# 5. Stream LIVE Linux host telemetry (/proc, /proc/net/tcp, /tmp, /dev/shm, and readable auth/audit logs) to the Hub:
+./target/release/shield-cli watch \
+  --live-linux \
+  --tail-log /var/log/auth.log \
+  --tag prod-db-01 \
+  --ship-to 10.0.1.10:8787 \
+  --node-keys ./node_keys \
+  --cycles 0 \
+  --interval-ms 5000 \
+  --rules ./unified_rules.shld \
+  ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
 ```
+- **`--live-linux`** streams real-time user-space process launches (`/proc`, skipping kernel `kworker` threads), new `LISTEN` and external `ESTABLISHED` TCP sockets (`/proc/net/tcp`), hot drop directories (`/tmp`, `/dev/shm`), and readable system logs (`/var/log/auth.log`, `/var/log/audit/audit.log`, or `--tail-log <path>`), signed with `Ed25519 + ts + nonce` alongside periodic host health heartbeats (`ONLINE` <= 90s / `STALE` 91–180s / `OFFLINE` > 180s).
 
 ### 2. Configuring Active Blocking & Quarantine (`--strict`)
 
