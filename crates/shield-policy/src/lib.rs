@@ -69,6 +69,7 @@ pub struct MetricsSnapshot {
     pub disk_total_gb: f64,
     pub disk_free_gb: f64,
     pub server_time_utc: String,
+    pub last_seen_epoch: u64,
     pub top_noisy_rules: Vec<(String, u64)>,
 }
 
@@ -97,9 +98,13 @@ fn format_utc_now() -> String {
 }
 
 impl MetricsSnapshot {
-    /// Populates local OS/Arch, CPU cores, RAM, Root Disk (`/`), Server UTC Time, and Agent RSS (`MiB`).
+    /// Populates local OS/Arch, CPU cores, RAM, Root Disk (`/`), Server UTC Time, `last_seen_epoch`, and Agent RSS (`MiB`).
     pub fn populate_host_system_info(&mut self) {
         self.server_time_utc = format_utc_now();
+        self.last_seen_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         self.os_arch = format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH);
         self.cpu_cores = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
@@ -184,7 +189,7 @@ impl MetricsSnapshot {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"host_id\":\"{}\",\"hostname\":\"{}\",\"env_tag\":\"{}\",\"os_arch\":\"{}\",\"cpu_cores\":{},\"ram_total_gb\":{:.1},\"ram_used_gb\":{:.1},\"disk_total_gb\":{:.1},\"disk_free_gb\":{:.1},\"server_time_utc\":\"{}\",\"events\":{},\"ev_per_sec\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"xor8_skip_pct\":{:.2},\"esdr_suppressed\":{},\"suppressed_allowlist\":{},\"ring_drops\":{},\"telemetry_gaps\":{},\"rss_mb\":{:.2},\"top_noisy\":[{}]}}",
+            "{{\"host_id\":\"{}\",\"hostname\":\"{}\",\"env_tag\":\"{}\",\"os_arch\":\"{}\",\"cpu_cores\":{},\"ram_total_gb\":{:.1},\"ram_used_gb\":{:.1},\"disk_total_gb\":{:.1},\"disk_free_gb\":{:.1},\"server_time_utc\":\"{}\",\"last_seen_epoch\":{},\"events\":{},\"ev_per_sec\":{:.1},\"p50_us\":{:.2},\"p95_us\":{:.2},\"p99_us\":{:.2},\"xor8_skip_pct\":{:.2},\"esdr_suppressed\":{},\"suppressed_allowlist\":{},\"ring_drops\":{},\"telemetry_gaps\":{},\"rss_mb\":{:.2},\"top_noisy\":[{}]}}",
             escape_json(&self.host_id),
             escape_json(&self.hostname),
             escape_json(&self.env_tag),
@@ -195,6 +200,7 @@ impl MetricsSnapshot {
             self.disk_total_gb,
             self.disk_free_gb,
             escape_json(&self.server_time_utc),
+            self.last_seen_epoch,
             self.events_processed,
             self.events_per_sec,
             self.p50_us,
@@ -739,7 +745,7 @@ pub fn render_offline_dashboard_html_with_fleet(
             ".fleet-bar{{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}} .fleet-sel{{min-width:290px;padding:10px 14px;border-radius:11px;border:1px solid var(--border);background:var(--panel2);color:var(--text);font-size:14px;font-weight:600}} .fleet-search{{width:260px;padding:10px 14px;border-radius:11px;border:1px solid var(--border);background:#06090f;color:var(--text);font-size:14px}}",
             ".fleet{{display:flex;gap:10px;overflow-x:auto;padding-bottom:6px;margin-bottom:14px}}",
             ".node{{display:flex;align-items:center;gap:10px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px 16px;font-size:14px;cursor:pointer;white-space:nowrap;transition:.15s}} .node:hover,.node.active{{border-color:var(--cyan);background:#122036;box-shadow:0 0 18px rgba(34,211,238,0.16)}}",
-            ".dot{{width:10px;height:10px;border-radius:50%;display:inline-block}} .dot.ok{{background:var(--green);box-shadow:0 0 8px var(--green)}} .dot.warn{{background:var(--amber)}}",
+            ".dot{{width:10px;height:10px;border-radius:50%;display:inline-block}} .dot.ok{{background:var(--green);box-shadow:0 0 8px var(--green)}} .dot.warn{{background:var(--amber);box-shadow:0 0 8px var(--amber)}} .dot.off{{background:var(--red);box-shadow:0 0 8px var(--red)}}",
             ".sysbar{{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;background:linear-gradient(135deg,rgba(19,28,43,0.95),rgba(13,20,32,0.95));border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:16px}}",
             ".sys-item{{display:flex;flex-direction:column;gap:5px}} .sys-lbl{{font-size:11.5px;text-transform:uppercase;letter-spacing:0.8px;color:var(--muted);font-weight:700}} .sys-val{{font-size:16px;font-weight:700;color:#f8fafc}}",
             ".g-track{{height:7px;background:#1e293b;border-radius:99px;overflow:hidden;margin-top:2px}} .g-fill{{height:100%;border-radius:99px;background:linear-gradient(90deg,var(--cyan),var(--blue))}}",
@@ -804,7 +810,7 @@ pub fn render_offline_dashboard_html_with_fleet(
             "<div class=\"sys-item\"><div class=\"sys-lbl\">System RAM</div><div id=\"s-ram\" class=\"sys-val\">-</div><div class=\"g-track\"><div id=\"g-ram\" class=\"g-fill\" style=\"width:0%\"></div></div></div>",
             "<div class=\"sys-item\"><div class=\"sys-lbl\">Root Disk (/)</div><div id=\"s-disk\" class=\"sys-val\">-</div><div class=\"g-track\"><div id=\"g-disk\" class=\"g-fill\" style=\"width:0%\"></div></div></div>",
             "<div class=\"sys-item\"><div class=\"sys-lbl\">Agent Footprint</div><div id=\"s-rss\" class=\"sys-val\" style=\"color:#34d399\">-</div></div>",
-            "<div class=\"sys-item\"><div class=\"sys-lbl\">Server Time</div><div id=\"s-time\" class=\"sys-val mono\" style=\"font-size:14px;color:#93c5fd\">-</div></div>",
+            "<div class=\"sys-item\"><div class=\"sys-lbl\">Server Time / Last Heartbeat</div><div id=\"s-time\" class=\"sys-val mono\" style=\"font-size:13px;color:#93c5fd\">-</div><div id=\"s-seen\" class=\"mono\" style=\"font-size:11.5px;color:#94a3b8\">-</div></div>",
             "</div>",
             "<div class=\"kpis\">",
             "<div class=\"kpi\"><div class=\"kpi-lbl\">Total Incidents</div><div id=\"k-total\" class=\"kpi-val\">{total}</div><div class=\"kpi-sub\">Suppressed by allowlist: {total_suppressed}</div></div>",
@@ -855,11 +861,12 @@ pub fn render_offline_dashboard_html_with_fleet(
             "window.createUser=async function(){{var u=document.getElementById('nu-name').value,p=document.getElementById('nu-pass').value,role=document.getElementById('nu-role').value;var r=await fetch('/api/users',{{method:'POST',headers:{{'Content-Type':'application/json','X-CSRF-Token':CSRF}},body:JSON.stringify({{username:u,password:p,role:role}})}});var d=await r.json();document.getElementById('user-msg').textContent=d.ok?'User created!':'Error: '+(d.error||r.status);if(d.ok)loadUsers();}};",
             "async function loadAudit(){{var r=await fetch('/api/audit');if(!r.ok)return;var list=await r.json();document.getElementById('audit-body').innerHTML=list.reverse().map(function(a){{return '<tr><td><code>'+a.chain_hash.slice(0,24)+'...</code></td><td class=\"mono\">'+JSON.stringify(a.event)+'</td></tr>';}}).join('');}};",
             "window.copyAllow=function(r){{if(navigator.clipboard)navigator.clipboard.writeText('rule:'+r);alert('Copied allowlist rule: rule:'+r);}};",
+            "function hostHealth(m){{var now=Math.floor(Date.now()/1000);var age=m.last_seen_epoch?Math.max(0,now-m.last_seen_epoch):0;if(age>180)return {{cls:'off',lbl:'OFFLINE',age:age}};if(age>90||m.ring_drops>0)return {{cls:'warn',lbl:'STALE',age:age}};return {{cls:'ok',lbl:'ONLINE',age:age}};}}",
             "window.filterHost=function(hid,el){{ACTIVE_HOST=hid;var sel=document.getElementById('host-select');if(sel&&sel.value!==hid)sel.value=hid;document.querySelectorAll('#fleet-pills .node').forEach(function(n){{n.classList.toggle('active',(n.getAttribute('data-hid')||'')===hid);}});renderScope();}};",
             "window.filterHostList=function(q){{var ql=(q||'').toLowerCase();var list=FLEET.filter(function(m){{return !ql||(m.hostname||'').toLowerCase().indexOf(ql)!==-1||(m.host_id||'').toLowerCase().indexOf(ql)!==-1||(m.env_tag||'').toLowerCase().indexOf(ql)!==-1;}});",
-            "var sel=document.getElementById('host-select');if(sel){{sel.innerHTML='<option value=\"\">All Hosts ('+FLEET.length+')</option>'+list.map(function(m){{return '<option value=\"'+m.host_id+'\">'+m.hostname+' ['+m.env_tag+'] ('+(m.cpu_cores||1)+'C, '+(m.rss_mb||0).toFixed(1)+' MiB)</option>';}}).join('');sel.value=ACTIVE_HOST;}}",
+            "var sel=document.getElementById('host-select');if(sel){{sel.innerHTML='<option value=\"\">All Hosts ('+FLEET.length+')</option>'+list.map(function(m){{var hh=hostHealth(m);return '<option value=\"'+m.host_id+'\">['+hh.lbl+'] '+m.hostname+' ['+m.env_tag+'] ('+(m.cpu_cores||1)+'C, '+(m.rss_mb||0).toFixed(1)+' MiB)</option>';}}).join('');sel.value=ACTIVE_HOST;}}",
             "var fc=document.getElementById('fleet-count');if(fc)fc.textContent=list.length+' / '+FLEET.length+' hosts shown';",
-            "var fp=document.getElementById('fleet-pills');if(fp){{var html='<div class=\"node'+(ACTIVE_HOST===''?' active':'')+'\" data-hid=\"\" onclick=\"filterHost(\\'\\',this)\"><b>All Hosts ('+FLEET.length+')</b></div>';list.slice(0,8).forEach(function(m){{var act=ACTIVE_HOST===m.host_id?' active':'';html+='<div class=\"node'+act+'\" data-hid=\"'+m.host_id+'\" onclick=\"filterHost(\\''+m.host_id+'\\',this)\"><span class=\"dot '+(m.ring_drops>0?'warn':'ok')+'\"></span><b>'+m.hostname+'</b> <span class=\"chip muted\">'+m.env_tag+'</span> <span class=\"mono\">'+(m.cpu_cores||1)+'C &middot; '+(m.rss_mb||0).toFixed(1)+' MiB</span></div>';}});if(list.length>8)html+='<div class=\"node\" style=\"cursor:default;color:var(--muted)\">+'+(list.length-8)+' more in dropdown</div>';fp.innerHTML=html;}}}};",
+            "var fp=document.getElementById('fleet-pills');if(fp){{var html='<div class=\"node'+(ACTIVE_HOST===''?' active':'')+'\" data-hid=\"\" onclick=\"filterHost(\\'\\',this)\"><b>All Hosts ('+FLEET.length+')</b></div>';list.slice(0,8).forEach(function(m){{var hh=hostHealth(m);var act=ACTIVE_HOST===m.host_id?' active':'';html+='<div class=\"node'+act+'\" data-hid=\"'+m.host_id+'\" onclick=\"filterHost(\\''+m.host_id+'\\',this)\"><span class=\"dot '+hh.cls+'\" title=\"'+hh.lbl+' ('+hh.age+'s ago)\"></span><b>'+m.hostname+'</b> <span class=\"chip muted\">'+m.env_tag+'</span> <span class=\"mono\">'+hh.lbl+' &middot; '+(m.cpu_cores||1)+'C &middot; '+(m.rss_mb||0).toFixed(1)+' MiB</span></div>';}});if(list.length>8)html+='<div class=\"node\" style=\"cursor:default;color:var(--muted)\">+'+(list.length-8)+' more in dropdown</div>';fp.innerHTML=html;}}}};",
             "filterHostList('');",
             "function updateSysBar(){{var nodes=ACTIVE_HOST?FLEET.filter(function(m){{return m.host_id===ACTIVE_HOST;}}):FLEET;if(!nodes.length)return;",
             "var cores=nodes.reduce(function(a,m){{return a+(m.cpu_cores||0);}},0);",
@@ -877,7 +884,11 @@ pub fn render_offline_dashboard_html_with_fleet(
             "document.getElementById('g-disk').style.width=dPct.toFixed(0)+'%';",
             "document.getElementById('g-disk').style.background=dPct>85?'#f43f5e':'linear-gradient(90deg,#10b981,#22d3ee)';",
             "document.getElementById('s-rss').textContent=rss.toFixed(1)+' MiB RSS';",
-            "document.getElementById('s-time').textContent=nodes[0].server_time_utc||'-';",
+            "var hh0=hostHealth(nodes[0]);",
+            "document.getElementById('s-time').textContent=(nodes[0].server_time_utc||'-');",
+            "var locT=nodes[0].last_seen_epoch?new Date(nodes[0].last_seen_epoch*1000).toLocaleTimeString():'-';",
+            "document.getElementById('s-seen').textContent=hh0.lbl+' · Last reply (local): '+locT+' ('+hh0.age+'s ago)';",
+            "document.getElementById('s-seen').style.color=hh0.cls==='off'?'#fb7185':(hh0.cls==='warn'?'#fbbf24':'#34d399');",
             "document.getElementById('k-p95').innerHTML=p95.toFixed(1)+' &micro;s';",
             "document.getElementById('k-eps').textContent=eps.toFixed(0)+' ev/s ('+(ACTIVE_HOST?'selected host':'fleet')+')';}}",
             "function drawArea(pts){{var c=document.getElementById('chart');if(!c)return;var dpr=window.devicePixelRatio||1;var r=c.getBoundingClientRect();if(r.width<10)return;c.width=r.width*dpr;c.height=r.height*dpr;var ctx=c.getContext('2d');ctx.scale(dpr,dpr);var w=r.width,h=r.height;ctx.clearRect(0,0,w,h);",
@@ -900,6 +911,7 @@ pub fn render_offline_dashboard_html_with_fleet(
             "document.getElementById('k-enf').textContent=String(sc.filter(function(p){{return p.e===1;}}).length);",
             "updateSysBar();drawArea(sc);drawDonut(sc);}}",
             "renderScope();window.addEventListener('resize',renderScope);",
+            "setInterval(async function(){{try{{var r=await fetch('/api/state');if(!r.ok)return;var d=await r.json();if(Array.isArray(d.fleet)&&d.fleet.length){{FLEET=d.fleet;var qEl=document.getElementById('host-search');filterHostList(qEl?qEl.value:'');updateSysBar();}}}}catch(_e){{}}}},3000);",
             "if(location.protocol.startsWith('http')){{try{{var ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws');var pill=document.getElementById('ws-pill');",
             "ws.onopen=function(){{if(pill)pill.textContent='● WS LIVE';}};",
             "ws.onclose=function(){{if(pill){{pill.textContent='○ WS OFFLINE';pill.style.color='#f59e0b';}}}};",

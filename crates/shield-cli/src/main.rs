@@ -1736,6 +1736,10 @@ fn cmd_watch(args: &[String]) {
                     let disk_total_gb = extract_json_f64(&item, "disk_total_gb").unwrap_or(0.0);
                     let disk_free_gb = extract_json_f64(&item, "disk_free_gb").unwrap_or(0.0);
                     let server_time_utc = extract_json_str(&item, "server_time_utc").unwrap_or_default();
+                    let now_seen = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
                     let eps = extract_json_f64(&item, "ev_per_sec").unwrap_or(0.0);
                     let p95 = extract_json_f64(&item, "p95_us").unwrap_or(0.0);
                     let rss = extract_json_f64(&item, "rss_mb").unwrap_or(0.0);
@@ -1752,6 +1756,7 @@ fn cmd_watch(args: &[String]) {
                             disk_total_gb,
                             disk_free_gb,
                             server_time_utc,
+                            last_seen_epoch: now_seen,
                             events_per_sec: eps,
                             p95_us: p95,
                             rss_mb: rss,
@@ -1817,7 +1822,8 @@ fn cmd_watch(args: &[String]) {
             srv.set_html(html);
             let prom: String = fleet.iter().map(MetricsSnapshot::to_prometheus).collect();
             srv.set_metrics(prom);
-            srv.set_state_json(snap.to_jsonl());
+            let fleet_arr: Vec<String> = fleet.iter().map(MetricsSnapshot::to_jsonl).collect();
+            srv.set_state_json(format!("{{\"fleet\":[{}]}}", fleet_arr.join(",")));
         }
 
         if max_cycles > 0 && cycle >= max_cycles {
