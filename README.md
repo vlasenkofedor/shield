@@ -256,10 +256,9 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **TLS & Safe Bind Enforcement:** Non-loopback binds (`0.0.0.0:8787`) are refused unless `--tls-terminated` is passed (behind a TLS-terminating reverse proxy such as nginx/Caddy/Envoy, enabling `Secure` cookies). Plaintext agent shipping to non-loopback hosts is refused unless an SSH reverse tunnel / loopback is used (or `--allow-insecure-http` is explicitly passed).
 - **Explicit Trust Root (`--key` Required):** Production binaries contain **no** embedded default signing or verification keys. Always generate your own Ed25519 keypair via `shield-cli keygen` (`0600` seed) and pass `--key <pub.hex>` explicitly.
 - **Runtime & Deployment Scope Notes:**
-  - `shield-hub.service` runs a long-lived Hub daemon via `shield-cli hub`.
-  - `shield-cli watch --live-linux --cycles 0` runs a long-lived Linux signal-collection process that currently uses periodic user-space polling (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs).
-  - There is currently no separate packaged or installable `shield-agent.service` systemd unit; host collection is started and managed separately from the Hub installer.
-  - Companion CO-RE eBPF C source (`crates/shield-sensors-linux/ebpf/shield_probe.bpf.c`) is included in the repository, but `shield-cli` does not auto-load it and does not read its ring buffer.
+  - `shield-hub.service` runs the long-lived Hub daemon via `shield-cli hub` (user `shield`, bound to `127.0.0.1:8787`).
+  - `shield-agent.service` runs the long-lived Linux live sensor (`shield-cli watch --live-linux --cycles 0` via `/usr/local/libexec/shield-agent-start`, user `shield-agent`), which currently uses periodic user-space polling (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs).
+  - Companion CO-RE eBPF C source (`crates/shield-sensors-linux/ebpf/shield_probe.bpf.c`) is included in the repository, but `shield-cli` does not auto-load it and does not read its ring buffer. Installing `shield-agent.service` manages the existing user-space polling process via systemd; it does not enable eBPF, prevent all attacks, or certify the product.
   - Agent ingest authentication uses `Ed25519` + `timestamp` + anti-replay `nonce` with verified `X-Shield-Node-Id` body binding; `PQ-WOTS+` public roots are pinned at enrollment as an experimental primitive (not full NIST FIPS 205 SLH-DSA).
   - SIMD NEON intrinsics accelerate `aarch64` builds (`Apple M4 Max` microbenchmark table above); `x86_64` builds use portable scalar loops (see the Linux `x86_64` verification table above).
 
@@ -438,7 +437,9 @@ Then run Steps 4 and 5 identically via `ssh -J ops@bastion.corp.local ops@10.20.
 
 - **Supported platforms:** Debian / Ubuntu on `x86_64` (`amd64`) and `aarch64` (`arm64`) (`glibc` binaries).
 - **Requirements:** `root` / `sudo`, `systemd`, `curl`.
-- **Scope:** `scripts/install.sh` currently installs **only the Hub role** (`--role hub`), which runs a long-lived Hub daemon via `shield-hub.service` (`shield-cli hub`). There is currently no separate installable `shield-agent.service` systemd unit; long-lived Linux host collection (`shield-cli watch --live-linux --cycles 0`) and enrollment (`shield-cli enroll`) are configured separately.
+- **Scope:** `scripts/install.sh` supports two separate roles:
+  - `--role hub` installs and starts **`shield-hub.service`** (`shield-cli hub`, user `shield`, loopback `127.0.0.1:8787`, dashboard & ingest collector).
+  - `--role agent` installs **`shield-agent.service`** (`shield-cli watch --live-linux --cycles 0`, user `shield-agent`), its wrapper `/usr/local/libexec/shield-agent-start`, and the config template `/etc/shield-agent/agent.env` **without enabling or starting the service**. Keys, signed bundles, and optional Hub enrollment must be provisioned before starting the agent.
 
 **Install the latest release:**
 ```bash
@@ -472,6 +473,53 @@ curl -fsSI http://127.0.0.1:8787/login
   ```bash
   gh attestation verify /usr/local/bin/shield-cli -R vlasenkofedor/shield
   ```
+
+### Install and Configure the Linux Live Sensor Agent (`shield-agent.service`)
+
+`shield-hub.service` and `shield-agent.service` are separate systemd units with separate system users (`shield` vs `shield-agent`) and separate directories (`/var/lib/shield` vs `/etc/shield-agent` + `/var/lib/shield-agent`). Running the installer with `--role agent` **is not sufficient by itself** to start monitoring: it installs the binary, unit, wrapper, and config template, and leaves `shield-agent.service` disabled until you provide your public key, signed bundles, and optional Hub enrollment.
+
+**Step 1 — Install the agent files (does not start the service):**
+```bash
+(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role agent)
+```
+*(Available in releases published with `shield-agent.service`, `shield-agent.env.example`, and `shield-agent-start`; pin a release tag with `--version vX.Y.Z` once published.)*
+
+**Step 2 — Provision public key and signed bundles (kept separate from secrets):**
+```bash
+sudo install -o root -g shield-agent -m 0640 ./prod.pub /etc/shield-agent/keys/prod.pub
+sudo install -o root -g shield-agent -m 0640 ./bytescope_elf_ed25519.shld /etc/shield-agent/bundles/bytescope_elf_ed25519.shld
+# Optional signed SHRL v2 rules bundle:
+sudo install -o root -g shield-agent -m 0640 ./unified_rules.shld /etc/shield-agent/bundles/unified_rules.shld
+```
+
+**Step 3 — (Optional) Enroll with a Hub before enabling shipping:**
+Do **not** store invite tokens or bootstrap secrets in `/etc/shield-agent/agent.env` or the systemd unit. Run `enroll` once as `shield-agent` (for example through an SSH reverse tunnel to `127.0.0.1:18787`), which writes `node.ed25519.seed` with `0600` permissions inside `/var/lib/shield-agent/node_keys`:
+```bash
+sudo -u shield-agent /usr/local/bin/shield-cli enroll \
+  --hub 127.0.0.1:18787 \
+  --token <ONE_TIME_INVITE_TOKEN> \
+  --tag prod-linux-01 \
+  /var/lib/shield-agent/node_keys
+```
+
+**Step 4 — Review `/etc/shield-agent/agent.env` and start the service:**
+Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). By default, `--strict` and quarantine are **disabled**. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
+```bash
+sudo systemctl enable --now shield-agent.service
+```
+
+**Inspect and manage `shield-agent.service`:**
+```bash
+sudo systemctl status shield-agent.service
+sudo systemctl restart shield-agent.service
+sudo journalctl -u shield-agent.service -f
+```
+
+**Operational scope and privilege notes:**
+- `shield-agent.service` runs `shield-cli watch --live-linux --cycles 0` using **periodic user-space polling** (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs). Companion eBPF C source exists in the repository (`crates/shield-sensors-linux/ebpf/shield_probe.bpf.c`), but `shield-cli` does **not** load it automatically and does not read its ring buffer.
+- The unit runs as the unprivileged `shield-agent` user with `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `UMask=0077`, and `ReadWritePaths=/var/lib/shield-agent/out` (deliberately omitting `PrivateTmp=yes` and `ProtectProc=invisible` so `/proc`, `/tmp`, and `/dev/shm` remain observable).
+- Because `shield-agent` is unprivileged, Linux restricts reading `/proc/<pid>/exe` of other users' processes and reading `/var/log/audit/audit.log`; to allow reading `/var/log/auth.log` on Debian/Ubuntu, add the service user to the `adm` group (`sudo usermod -aG adm shield-agent && sudo systemctl restart shield-agent.service`).
+- Installing this systemd unit does not enable eBPF, guarantee prevention of all attacks, or provide regulatory/FIPS certification.
 
 ### Build & Run from Source
 

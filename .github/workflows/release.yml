@@ -64,12 +64,21 @@ jobs:
           pattern: release-*
           path: release-assets
           merge-multiple: true
-      - name: Add installer and systemd unit
+      - name: Add installer, systemd units, and agent helper files
         run: |
           install -m 0755 scripts/install.sh release-assets/install.sh
           install -m 0644 packaging/systemd/shield-hub.service release-assets/shield-hub.service
+          install -m 0644 packaging/systemd/shield-agent.service release-assets/shield-agent.service
+          install -m 0644 packaging/systemd/shield-agent.env.example release-assets/shield-agent.env.example
+          install -m 0755 packaging/systemd/shield-agent-start release-assets/shield-agent-start
           cd release-assets
-          sha256sum shield-cli-linux-*-gnu.tar.gz install.sh shield-hub.service > SHA256SUMS
+          sha256sum \
+            shield-cli-linux-*-gnu.tar.gz \
+            install.sh \
+            shield-hub.service \
+            shield-agent.service \
+            shield-agent.env.example \
+            shield-agent-start > SHA256SUMS
       - name: Attest release assets
         if: ${{ github.event.repository.private == false || vars.SHIELD_ATTEST_PRIVATE == 'true' }}
         uses: actions/attest@v4
@@ -78,6 +87,9 @@ jobs:
             release-assets/*.tar.gz
             release-assets/install.sh
             release-assets/shield-hub.service
+            release-assets/shield-agent.service
+            release-assets/shield-agent.env.example
+            release-assets/shield-agent-start
             release-assets/SHA256SUMS
       - name: Publish GitHub release
         env:

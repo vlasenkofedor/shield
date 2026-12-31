@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Exit code 78 (EX_CONFIG) prevents systemd from crash-looping on missing
+# configuration or incomplete enrollment (paired with RestartPreventExitStatus=78).
+readonly EX_CONFIG=78
+readonly SHIELD_BIN="${SHIELD_BIN:-/usr/local/bin/shield-cli}"
+
+config_err() {
+  printf 'shield-agent: configuration error: %s\n' "$*" >&2
+  exit "$EX_CONFIG"
+}
+
+[[ -x "$SHIELD_BIN" ]] || config_err "shield-cli binary not executable at $SHIELD_BIN"
+
+[[ -n "${SHIELD_PUBLIC_KEY:-}" ]] || config_err "SHIELD_PUBLIC_KEY is not set in /etc/shield-agent/agent.env"
+[[ -r "$SHIELD_PUBLIC_KEY" ]] || config_err "SHIELD_PUBLIC_KEY is missing or unreadable: $SHIELD_PUBLIC_KEY"
+
+[[ -n "${SHIELD_BYTESCOPE_BUNDLE:-}" ]] || config_err "SHIELD_BYTESCOPE_BUNDLE is not set in /etc/shield-agent/agent.env"
+[[ -r "$SHIELD_BYTESCOPE_BUNDLE" ]] || config_err "SHIELD_BYTESCOPE_BUNDLE is missing or unreadable: $SHIELD_BYTESCOPE_BUNDLE"
+
+[[ -n "${SHIELD_WATCH_DIR:-}" ]] || config_err "SHIELD_WATCH_DIR is not set"
+[[ -d "$SHIELD_WATCH_DIR" ]] || config_err "SHIELD_WATCH_DIR does not exist: $SHIELD_WATCH_DIR"
+
+[[ -n "${SHIELD_OUT_DIR:-}" ]] || config_err "SHIELD_OUT_DIR is not set"
+[[ -d "$SHIELD_OUT_DIR" && -w "$SHIELD_OUT_DIR" ]] || config_err "SHIELD_OUT_DIR does not exist or is not writable: $SHIELD_OUT_DIR"
+
+interval_ms="${SHIELD_INTERVAL_MS:-5000}"
+if [[ ! "$interval_ms" =~ ^[0-9]+$ ]] || (( interval_ms < 250 )); then
+  config_err "SHIELD_INTERVAL_MS must be an integer >= 250 (got: $interval_ms)"
+fi
+
+tag="${SHIELD_TAG:-linux-agent}"
+
+args=(
+  watch
+  --key "$SHIELD_PUBLIC_KEY"
+  --live-linux
+  --cycles 0
+  --interval-ms "$interval_ms"
+  --tag "$tag"
+)
+
+if [[ -n "${SHIELD_RULES_BUNDLE:-}" ]]; then
+  [[ -r "$SHIELD_RULES_BUNDLE" ]] || config_err "SHIELD_RULES_BUNDLE is missing or unreadable: $SHIELD_RULES_BUNDLE"
+  args+=(--rules "$SHIELD_RULES_BUNDLE")
+fi
+
+if [[ -n "${SHIELD_ALLOWLIST:-}" ]]; then
+  [[ -r "$SHIELD_ALLOWLIST" ]] || config_err "SHIELD_ALLOWLIST is missing or unreadable: $SHIELD_ALLOWLIST"
+  args+=(--allowlist "$SHIELD_ALLOWLIST")
+fi
+
+if [[ -n "${SHIELD_TAIL_LOG:-}" ]]; then
+  [[ -r "$SHIELD_TAIL_LOG" ]] || config_err "SHIELD_TAIL_LOG is missing or unreadable: $SHIELD_TAIL_LOG"
+  args+=(--tail-log "$SHIELD_TAIL_LOG")
+fi
+
+if [[ -n "${SHIELD_SHIP_TO:-}" ]]; then
+  [[ -n "${SHIELD_NODE_KEYS_DIR:-}" ]] || config_err "SHIELD_SHIP_TO is set, but SHIELD_NODE_KEYS_DIR is empty (complete enrollment first)"
+  seed_file="${SHIELD_NODE_KEYS_DIR}/node.ed25519.seed"
+  [[ -r "$seed_file" ]] || config_err "enrollment seed missing or unreadable: $seed_file (run shield-cli enroll first)"
+  seed_mode="$(stat -c '%a' "$seed_file" 2>/dev/null || true)"
+  if [[ "$seed_mode" != "600" && "$seed_mode" != "400" ]]; then
+    config_err "enrollment seed must have 0600 permissions (got ${seed_mode:-unknown}): $seed_file"
+  fi
+  args+=(--ship-to "$SHIELD_SHIP_TO" --node-keys "$SHIELD_NODE_KEYS_DIR")
+  if [[ "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == "1" ]]; then
+    args+=(--allow-insecure-http)
+  fi
+fi
+
+args+=(
+  "$SHIELD_BYTESCOPE_BUNDLE"
+  "$SHIELD_WATCH_DIR"
+  "$SHIELD_OUT_DIR"
+)
+
+exec "$SHIELD_BIN" "${args[@]}"
