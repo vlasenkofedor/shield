@@ -40,6 +40,29 @@ fn test_e2e_keygen_compile_merge_verify_and_scan_rules() {
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&seed).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "private seed must have 0600 permissions");
+        // Verify keygen does NOT mutate permissions of an existing shared parent directory
+        let shared = dir.join("shared_0755");
+        fs::create_dir_all(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        let sh_seed = shared.join("s.seed");
+        let sh_pub = shared.join("s.pub");
+        let sh_out = Command::new(cli_bin())
+            .args([
+                "keygen",
+                sh_seed.to_str().unwrap(),
+                sh_pub.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(sh_out.status.success());
+        assert_eq!(
+            fs::metadata(&sh_seed).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 
     // Production binary must refuse pack/verify without explicit --key (no embedded default dev key)

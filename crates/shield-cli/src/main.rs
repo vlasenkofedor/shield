@@ -55,7 +55,36 @@ fn is_loopback_target(addr: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+}
+
+fn write_secret_file(
+    path: &std::path::Path,
+    content: &str,
+    tighten_parent_dir: bool,
+) -> std::io::Result<()> {
     use std::io::Write;
     if let Ok(md) = fs::symlink_metadata(path) {
         if md.file_type().is_symlink() || !md.is_file() {
@@ -67,25 +96,31 @@ fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<(
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            if let Ok(md) = fs::symlink_metadata(parent) {
+            let existed = parent.exists();
+            if existed {
+                let md = fs::symlink_metadata(parent)?;
                 if md.file_type().is_symlink() || !md.is_dir() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "refusing to use symlink as secret parent directory",
                     ));
                 }
+            } else {
+                fs::create_dir_all(parent)?;
             }
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                let dmode = fs::symlink_metadata(parent)?.permissions().mode() & 0o777;
-                if dmode != 0o700 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("secret directory mode expected 0700, got {dmode:o}"),
-                    ));
+            // Only tighten parent directory to 0700 if newly created OR explicitly dedicated (never chmod shared dirs like /tmp)
+            if !existed || tighten_parent_dir {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+                    let dmode = fs::symlink_metadata(parent)?.permissions().mode() & 0o777;
+                    if dmode != 0o700 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!("secret directory mode expected 0700, got {dmode:o}"),
+                        ));
+                    }
                 }
             }
         }
@@ -95,7 +130,7 @@ fn write_secret_file(path: &std::path::Path, content: &str) -> std::io::Result<(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(unix_o_nofollow());
     }
     let mut f = opts.open(path)?;
     f.write_all(content.as_bytes())?;
@@ -184,6 +219,7 @@ fn cmd_keygen(args: &[String]) {
     write_secret_file(
         std::path::Path::new(&args[0]),
         &format!("{}\n", hex_encode(&seed)),
+        false,
     )
     .expect("failed to write private seed (0600)");
     fs::write(&args[1], format!("{}\n", hex_encode(&pk))).expect("failed to write public key");
@@ -3066,6 +3102,7 @@ fn cmd_enroll(args: &[String]) {
     write_secret_file(
         &node_dir.join("node.ed25519.seed"),
         &format!("{}\n", hex_encode(&ed_seed)),
+        true,
     )
     .expect("write node seed (0600)");
     fs::write(

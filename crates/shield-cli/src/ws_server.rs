@@ -652,8 +652,17 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
             return;
         }
         if request_line.starts_with("POST /api/logout") {
-            if let Ok(mut auth) = auth_mtx.lock() {
-                auth.logout(&sess.token, now);
+            let persist_ok = match auth_mtx.lock() {
+                Ok(mut auth) => auth.logout(&sess.token, now).is_ok(),
+                Err(_) => false,
+            };
+            if !persist_ok {
+                send_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "{\"error\":\"logout_audit_persistence_failed\"}",
+                );
+                return;
             }
             let resp = format!(
                 "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Set-Cookie: shield_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"

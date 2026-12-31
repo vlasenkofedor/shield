@@ -527,9 +527,12 @@ impl AuthEngine {
             created_at: now_sec,
             last_seen: now_sec,
         };
-        self.sessions.insert(token, sess.clone());
+        self.sessions.insert(token.clone(), sess.clone());
         self.record_audit(username, "LOGIN_OK", client_ip, now_sec);
-        let _ = self.save_state();
+        if let Err(e) = self.save_state() {
+            self.sessions.remove(&token);
+            return Err(e);
+        }
         Ok(sess)
     }
 
@@ -561,13 +564,16 @@ impl AuthEngine {
     }
 
     /// Server-side session revocation on logout with durable audit persistence.
-    pub fn logout(&mut self, token: &str, now_sec: u64) -> bool {
+    ///
+    /// # Errors
+    /// Returns [`AuthError::PersistenceError`] if persisting the logout audit record fails.
+    pub fn logout(&mut self, token: &str, now_sec: u64) -> Result<bool, AuthError> {
         if let Some(sess) = self.sessions.remove(token) {
             self.record_audit(&sess.username, "LOGOUT", &sess.username, now_sec);
-            let _ = self.save_state();
-            true
+            self.save_state()?;
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
@@ -1082,6 +1088,31 @@ fn create_private_dir(dir: &Path) -> Result<(), AuthError> {
     Ok(())
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+}
+
 fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
     use std::io::Write;
     if let Ok(md) = std::fs::symlink_metadata(path) {
@@ -1094,7 +1125,7 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(unix_o_nofollow());
     }
     let mut f = opts.open(path).map_err(|_| AuthError::PersistenceError)?;
     f.write_all(data).map_err(|_| AuthError::PersistenceError)?;
@@ -1439,8 +1470,8 @@ mod tests {
         a1.revoke_node(&s1.token, &s1.csrf_token, "h-persist", 2006)
             .unwrap();
 
-        // Server-side logout revokes token immediately
-        assert!(a1.logout(&s1.token, 2007));
+        // Server-side logout revokes token immediately and persists audit
+        assert!(a1.logout(&s1.token, 2007).unwrap());
         assert_eq!(
             a1.validate_session(&s1.token, 2008, false).unwrap_err(),
             AuthError::Unauthorized

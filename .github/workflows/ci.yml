@@ -17,7 +17,39 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy (strict)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Workspace tests (clean clone)
+      - name: Workspace tests (clean clone with loopback)
         run: cargo test --release --workspace --locked
-      - name: Docker image build
-        run: docker build -t shield-prime:ci .
+      - name: Build release binary
+        run: cargo build --release --locked -p shield-cli
+      - name: Docker image build & non-root smoke test
+        run: |
+          docker build -t shield-prime:ci .
+          docker run --rm --read-only --tmpfs /tmp shield-prime:ci --version
+          docker run --rm --read-only --tmpfs /tmp -v /tmp/ci-keygen:/var/lib/shield/data shield-prime:ci keygen /var/lib/shield/data/test.seed /var/lib/shield/data/test.pub
+
+  linux-distro-matrix:
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:12-slim
+          - debian:13-slim
+          - ubuntu:24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker runtime & extract binary
+        run: |
+          docker build -t shield-prime:ci .
+          docker create --name shield-extract shield-prime:ci
+          docker cp shield-extract:/usr/local/bin/shield-cli ./shield-cli
+          docker rm shield-extract
+      - name: Runtime smoke test on ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD/shield-cli:/usr/local/bin/shield-cli:ro" "${{ matrix.image }}" sh -eu -c '
+            shield-cli --version
+            shield-cli --help >/dev/null
+            mkdir -p /tmp/s && shield-cli keygen /tmp/s/k.seed /tmp/s/k.pub
+            test "$(stat -c %a /tmp/s/k.seed)" = "600"
+          '
