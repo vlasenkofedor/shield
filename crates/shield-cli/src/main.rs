@@ -1702,10 +1702,10 @@ fn cmd_watch(args: &[String]) {
             events_processed: total_scanned,
             events_per_sec: (total_scanned as f64) / elapsed_s,
             suppressed_allowlist: allowlist.suppressed_count,
-            rss_mb: MetricsSnapshot::read_rss_mb(),
             top_noisy_rules: noisy,
             ..MetricsSnapshot::default()
         };
+        snap.populate_host_system_info();
         snap.set_latencies_from_samples(&lat_samples);
         if metrics_ring.len() >= MAX_METRICS_LINES {
             metrics_ring.pop_front();
@@ -1729,6 +1729,13 @@ fn cmd_watch(args: &[String]) {
                     let hid = extract_json_str(&item, "host_id").unwrap_or_else(|| "remote".to_string());
                     let hname = extract_json_str(&item, "hostname").unwrap_or_else(|| hid.clone());
                     let etag = extract_json_str(&item, "env_tag").unwrap_or_else(|| "remote".to_string());
+                    let os_arch = extract_json_str(&item, "os_arch").unwrap_or_else(|| "linux/x86_64".to_string());
+                    let cpu_cores = extract_json_f64(&item, "cpu_cores").unwrap_or(1.0) as usize;
+                    let ram_total_gb = extract_json_f64(&item, "ram_total_gb").unwrap_or(0.0);
+                    let ram_used_gb = extract_json_f64(&item, "ram_used_gb").unwrap_or(0.0);
+                    let disk_total_gb = extract_json_f64(&item, "disk_total_gb").unwrap_or(0.0);
+                    let disk_free_gb = extract_json_f64(&item, "disk_free_gb").unwrap_or(0.0);
+                    let server_time_utc = extract_json_str(&item, "server_time_utc").unwrap_or_default();
                     let eps = extract_json_f64(&item, "ev_per_sec").unwrap_or(0.0);
                     let p95 = extract_json_f64(&item, "p95_us").unwrap_or(0.0);
                     let rss = extract_json_f64(&item, "rss_mb").unwrap_or(0.0);
@@ -1738,6 +1745,13 @@ fn cmd_watch(args: &[String]) {
                             host_id: hid,
                             hostname: hname,
                             env_tag: etag,
+                            os_arch,
+                            cpu_cores,
+                            ram_total_gb,
+                            ram_used_gb,
+                            disk_total_gb,
+                            disk_free_gb,
+                            server_time_utc,
                             events_per_sec: eps,
                             p95_us: p95,
                             rss_mb: rss,
