@@ -69,14 +69,14 @@ const fn unix_o_nofollow() -> i32 {
     }
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
-        0x10000
+        0o100_000 // 0x8000 in Linux arm/arm64 UAPI (0x10000 is O_DIRECT)
     }
     #[cfg(all(
         target_os = "linux",
         not(any(target_arch = "aarch64", target_arch = "arm"))
     ))]
     {
-        0x20000
+        0o400_000 // 0x20000 in Linux asm-generic/x86_64 UAPI
     }
 }
 

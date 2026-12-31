@@ -527,10 +527,14 @@ impl AuthEngine {
             created_at: now_sec,
             last_seen: now_sec,
         };
+        let prev_audit_hash = self.audit_prev_hash;
+        let prev_audit_len = self.audit_entries.len();
         self.sessions.insert(token.clone(), sess.clone());
         self.record_audit(username, "LOGIN_OK", client_ip, now_sec);
         if let Err(e) = self.save_state() {
             self.sessions.remove(&token);
+            self.audit_entries.truncate(prev_audit_len);
+            self.audit_prev_hash = prev_audit_hash;
             return Err(e);
         }
         Ok(sess)
@@ -563,14 +567,21 @@ impl AuthEngine {
         Ok(sess.clone())
     }
 
-    /// Server-side session revocation on logout with durable audit persistence.
+    /// Server-side session revocation on logout with transactional durable audit persistence.
     ///
     /// # Errors
-    /// Returns [`AuthError::PersistenceError`] if persisting the logout audit record fails.
+    /// Returns [`AuthError::PersistenceError`] if persisting the logout audit record fails (rolls back audit & session atomically).
     pub fn logout(&mut self, token: &str, now_sec: u64) -> Result<bool, AuthError> {
         if let Some(sess) = self.sessions.remove(token) {
+            let prev_audit_hash = self.audit_prev_hash;
+            let prev_audit_len = self.audit_entries.len();
             self.record_audit(&sess.username, "LOGOUT", &sess.username, now_sec);
-            self.save_state()?;
+            if let Err(e) = self.save_state() {
+                self.audit_entries.truncate(prev_audit_len);
+                self.audit_prev_hash = prev_audit_hash;
+                self.sessions.insert(token.to_string(), sess);
+                return Err(e);
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -1102,14 +1113,14 @@ const fn unix_o_nofollow() -> i32 {
     }
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
-        0x10000
+        0o100_000 // 0x8000 in Linux arm/arm64 UAPI (0x10000 is O_DIRECT)
     }
     #[cfg(all(
         target_os = "linux",
         not(any(target_arch = "aarch64", target_arch = "arm"))
     ))]
     {
-        0x20000
+        0o400_000 // 0x20000 in Linux asm-generic/x86_64 UAPI
     }
 }
 
@@ -1564,6 +1575,40 @@ mod tests {
             assert_eq!(m, 0o600);
             let _ = std::fs::remove_dir_all(&p_dir);
         }
+
+        // Transactional rollback test: force save_state() failure during login & logout
+        let tmp_blocker = dir.join("auth_state.v1.tmp");
+        std::fs::create_dir(&tmp_blocker).unwrap();
+        let audit_len_before = a2.audit_entries().len();
+        assert_eq!(
+            a2.login("admin", "RotatedStrong#2026", "127.0.0.1", 3010)
+                .unwrap_err(),
+            AuthError::PersistenceError
+        );
+        assert_eq!(
+            a2.audit_entries().len(),
+            audit_len_before,
+            "failed login must roll back in-memory LOGIN_OK audit entry"
+        );
+        assert_eq!(
+            a2.logout(&s2.token, 3011).unwrap_err(),
+            AuthError::PersistenceError
+        );
+        assert_eq!(
+            a2.audit_entries().len(),
+            audit_len_before,
+            "failed logout must roll back in-memory LOGOUT audit entry"
+        );
+        assert!(
+            a2.validate_session(&s2.token, 3012, false).is_ok(),
+            "failed logout must roll back session atomically for retry"
+        );
+        std::fs::remove_dir(&tmp_blocker).unwrap();
+        assert!(a2.logout(&s2.token, 3013).unwrap());
+        assert_eq!(
+            a2.validate_session(&s2.token, 3014, false).unwrap_err(),
+            AuthError::Unauthorized
+        );
 
         // XSS / JSON escaping check
         let esc = escape_json_str("</script><img onerror=\"alert(1)\">\n\x07");

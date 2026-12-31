@@ -25,7 +25,7 @@ jobs:
         run: |
           docker build -t shield-prime:ci .
           docker run --rm --read-only --tmpfs /tmp shield-prime:ci --version
-          docker run --rm --read-only --tmpfs /tmp -v /tmp/ci-keygen:/var/lib/shield/data shield-prime:ci keygen /var/lib/shield/data/test.seed /var/lib/shield/data/test.pub
+          docker run --rm --read-only --tmpfs /tmp --tmpfs /var/lib/shield/data:uid=10001,gid=10001,mode=0700 shield-prime:ci keygen /var/lib/shield/data/test.seed /var/lib/shield/data/test.pub
 
   linux-distro-matrix:
     needs: verify

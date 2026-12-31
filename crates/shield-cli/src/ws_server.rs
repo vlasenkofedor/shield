@@ -441,6 +441,13 @@ fn handle_connection(mut stream: TcpStream, st: &Arc<ServerState>) {
                         "{\"error\":\"input_too_long\"}",
                     );
                 }
+                Err(AuthError::PersistenceError) => {
+                    send_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "{\"error\":\"login_audit_persistence_failed\"}",
+                    );
+                }
                 Err(_) => {
                     send_json(
                         &mut stream,
