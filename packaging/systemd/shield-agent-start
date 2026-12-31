@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-readonly CONFIG=/etc/shield-agent/agent.env
+readonly CONFIG_DIR=/etc/shield-agent
+readonly CONFIG="$CONFIG_DIR/agent.env"
 readonly EX_CONFIG=78
 
 fail_config() {
@@ -27,10 +28,88 @@ while (($#)); do
   esac
 done
 
+# Validate config directory and file ownership/mode before parsing (never source/eval).
+[[ -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || fail_config "missing or unsafe $CONFIG_DIR"
+dir_uid="$(stat -c '%u' "$CONFIG_DIR")"
+dir_mode="$(stat -c '%a' "$CONFIG_DIR")"
+[[ "$dir_uid" == "0" ]] || fail_config "$CONFIG_DIR must be owned by root (got uid=$dir_uid)"
+(( (8#$dir_mode & 0022) == 0 )) || fail_config "$CONFIG_DIR must not be group/world-writable (got mode=$dir_mode)"
+
 [[ -r "$CONFIG" && -f "$CONFIG" && ! -L "$CONFIG" ]] || fail_config "missing or unsafe $CONFIG"
-# The installer makes this file root-owned and group-readable by shield-agent.
-# shellcheck disable=SC1090
-source "$CONFIG"
+cfg_uid="$(stat -c '%u' "$CONFIG")"
+cfg_mode="$(stat -c '%a' "$CONFIG")"
+[[ "$cfg_uid" == "0" ]] || fail_config "$CONFIG must be owned by root (got uid=$cfg_uid)"
+(( (8#$cfg_mode & 0137) == 0 )) || fail_config "$CONFIG must have mode 0640 or 0600 (got mode=$cfg_mode)"
+
+cfg_public_key=""
+cfg_bundle=""
+cfg_watch_dir=""
+cfg_out_dir=""
+cfg_tag=""
+cfg_interval_ms=""
+cfg_ebpf=""
+cfg_rules_bundle=""
+cfg_allowlist=""
+cfg_tail_log=""
+cfg_quarantine_dir=""
+cfg_strict=""
+cfg_ship_to=""
+cfg_node_keys_dir=""
+cfg_allow_insecure_http=""
+
+declare -A seen_keys=()
+line_no=0
+while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+  line_no=$((line_no + 1))
+  line="${raw_line%$'\r'}"
+  if [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]]; then
+    continue
+  fi
+  if [[ ! "$line" =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+    fail_config "unsafe or invalid syntax in $CONFIG at line $line_no (expected plain KEY=VALUE)"
+  fi
+  key="${BASH_REMATCH[1]}"
+  val="${BASH_REMATCH[2]}"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+
+  if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+    val="${BASH_REMATCH[1]}"
+  elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+    val="${BASH_REMATCH[1]}"
+  elif [[ "$val" == *\"* || "$val" == *\'* ]]; then
+    fail_config "unmatched or embedded quotes in $CONFIG at line $line_no"
+  fi
+
+  # shellcheck disable=SC2016
+  if [[ "$val" == *'$('* || "$val" == *'${'* || "$val" == *'`'* || "$val" == *';'* || "$val" == *'|'* || "$val" == *'&'* || "$val" == *'<'* || "$val" == *'>'* || "$val" == *\"* || "$val" == *\'* ]]; then
+    fail_config "executable or shell syntax rejected in $CONFIG at line $line_no"
+  fi
+
+  if [[ -n "${seen_keys[$key]:-}" ]]; then
+    fail_config "duplicate $key declaration in $CONFIG at line $line_no"
+  fi
+  seen_keys["$key"]=1
+
+  case "$key" in
+    SHIELD_PUBLIC_KEY) cfg_public_key="$val" ;;
+    SHIELD_BYTESCOPE_BUNDLE) cfg_bundle="$val" ;;
+    SHIELD_WATCH_DIR) cfg_watch_dir="$val" ;;
+    SHIELD_OUT_DIR) cfg_out_dir="$val" ;;
+    SHIELD_TAG) cfg_tag="$val" ;;
+    SHIELD_INTERVAL_MS) cfg_interval_ms="$val" ;;
+    SHIELD_EBPF) cfg_ebpf="$val" ;;
+    SHIELD_RULES_BUNDLE) cfg_rules_bundle="$val" ;;
+    SHIELD_ALLOWLIST) cfg_allowlist="$val" ;;
+    SHIELD_TAIL_LOG) cfg_tail_log="$val" ;;
+    SHIELD_QUARANTINE_DIR) cfg_quarantine_dir="$val" ;;
+    SHIELD_STRICT) cfg_strict="$val" ;;
+    SHIELD_SHIP_TO) cfg_ship_to="$val" ;;
+    SHIELD_NODE_KEYS_DIR) cfg_node_keys_dir="$val" ;;
+    SHIELD_ALLOW_INSECURE_HTTP) cfg_allow_insecure_http="$val" ;;
+    *) fail_config "unknown configuration key '$key' in $CONFIG at line $line_no" ;;
+  esac
+done < "$CONFIG"
 
 require_readable_file() {
   local label="$1"
@@ -38,17 +117,19 @@ require_readable_file() {
   [[ -n "$path" && -f "$path" && -r "$path" && ! -L "$path" ]] || fail_config "$label is missing, unreadable, or not a regular file: $path"
 }
 
-readonly public_key="${SHIELD_PUBLIC_KEY:-/etc/shield-agent/keys/prod.pub}"
-readonly bundle="${SHIELD_BYTESCOPE_BUNDLE:-/etc/shield-agent/bundles/bytescope_elf_ed25519.shld}"
-readonly watch_dir="${SHIELD_WATCH_DIR:-/var/lib/shield-agent/watch}"
-readonly out_dir="${SHIELD_OUT_DIR:-/var/lib/shield-agent/out}"
-readonly tag="${SHIELD_TAG:-linux-agent}"
-readonly interval_ms="${SHIELD_INTERVAL_MS:-1000}"
+readonly public_key="${cfg_public_key:-/etc/shield-agent/keys/prod.pub}"
+readonly bundle="${cfg_bundle:-/etc/shield-agent/bundles/bytescope_elf_ed25519.shld}"
+readonly watch_dir="${cfg_watch_dir:-/var/lib/shield-agent/watch}"
+readonly out_dir="${cfg_out_dir:-/var/lib/shield-agent/out}"
+readonly tag="${cfg_tag:-linux-agent}"
+readonly interval_ms="${cfg_interval_ms:-1000}"
 if [[ -n "$unit_ebpf" ]]; then
   readonly ebpf="$unit_ebpf"
 else
-  readonly ebpf="${SHIELD_EBPF:-0}"
+  readonly ebpf="${cfg_ebpf:-0}"
 fi
+readonly strict_mode="${cfg_strict:-0}"
+readonly allow_insecure_http="${cfg_allow_insecure_http:-0}"
 
 require_readable_file "public key" "$public_key"
 require_readable_file "signed ByteScope bundle" "$bundle"
@@ -58,9 +139,9 @@ if [[ ! "$interval_ms" =~ ^(0|[1-9][0-9]*)$ ]] || ((10#$interval_ms < 250)); the
   fail_config "SHIELD_INTERVAL_MS must be an integer >= 250"
 fi
 [[ "$ebpf" == 0 || "$ebpf" == 1 ]] || fail_config "SHIELD_EBPF must be 0 or 1"
-[[ "${SHIELD_STRICT:-0}" == 0 || "${SHIELD_STRICT:-0}" == 1 ]] || \
+[[ "$strict_mode" == 0 || "$strict_mode" == 1 ]] || \
   fail_config "SHIELD_STRICT must be 0 or 1"
-[[ "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == 0 || "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == 1 ]] || \
+[[ "$allow_insecure_http" == 0 || "$allow_insecure_http" == 1 ]] || \
   fail_config "SHIELD_ALLOW_INSECURE_HTTP must be 0 or 1"
 
 args=(watch --key "$public_key" --live-linux --cycles 0 --interval-ms "$interval_ms" --tag "$tag" "$bundle" "$watch_dir" "$out_dir")
@@ -68,31 +149,31 @@ if [[ "$ebpf" == 1 ]]; then
   args+=(--ebpf)
 fi
 
-if [[ -n "${SHIELD_RULES_BUNDLE:-}" ]]; then
-  require_readable_file "signed rules bundle" "$SHIELD_RULES_BUNDLE"
-  args+=(--rules "$SHIELD_RULES_BUNDLE")
+if [[ -n "$cfg_rules_bundle" ]]; then
+  require_readable_file "signed rules bundle" "$cfg_rules_bundle"
+  args+=(--rules "$cfg_rules_bundle")
 fi
-if [[ -n "${SHIELD_ALLOWLIST:-}" ]]; then
-  require_readable_file "allowlist" "$SHIELD_ALLOWLIST"
-  args+=(--allowlist "$SHIELD_ALLOWLIST")
+if [[ -n "$cfg_allowlist" ]]; then
+  require_readable_file "allowlist" "$cfg_allowlist"
+  args+=(--allowlist "$cfg_allowlist")
 fi
-if [[ -n "${SHIELD_TAIL_LOG:-}" ]]; then
-  [[ -r "$SHIELD_TAIL_LOG" && -f "$SHIELD_TAIL_LOG" ]] || fail_config "tail log is missing or unreadable: $SHIELD_TAIL_LOG"
-  args+=(--tail-log "$SHIELD_TAIL_LOG")
+if [[ -n "$cfg_tail_log" ]]; then
+  [[ -r "$cfg_tail_log" && -f "$cfg_tail_log" ]] || fail_config "tail log is missing or unreadable: $cfg_tail_log"
+  args+=(--tail-log "$cfg_tail_log")
 fi
-if [[ -n "${SHIELD_QUARANTINE_DIR:-}" ]]; then
-  args+=(--quarantine-dir "$SHIELD_QUARANTINE_DIR" --strict)
-elif [[ "${SHIELD_STRICT:-0}" == 1 ]]; then
+if [[ -n "$cfg_quarantine_dir" ]]; then
+  args+=(--quarantine-dir "$cfg_quarantine_dir" --strict)
+elif [[ "$strict_mode" == 1 ]]; then
   args+=(--strict)
 fi
-if [[ -n "${SHIELD_SHIP_TO:-}" ]]; then
-  readonly node_keys_dir="${SHIELD_NODE_KEYS_DIR:-/var/lib/shield-agent/node_keys}"
+if [[ -n "$cfg_ship_to" ]]; then
+  readonly node_keys_dir="${cfg_node_keys_dir:-/var/lib/shield-agent/node_keys}"
   readonly node_seed="$node_keys_dir/node.ed25519.seed"
   [[ -d "$node_keys_dir" && -f "$node_seed" && -r "$node_seed" && ! -L "$node_seed" ]] || \
     fail_config "Hub shipping requires enrolled $node_seed"
   [[ "$(stat -c '%a' "$node_seed")" == 600 ]] || fail_config "$node_seed must have mode 0600"
-  args+=(--ship-to "$SHIELD_SHIP_TO" --node-keys "$node_keys_dir")
-  if [[ "${SHIELD_ALLOW_INSECURE_HTTP:-0}" == 1 ]]; then
+  args+=(--ship-to "$cfg_ship_to" --node-keys "$node_keys_dir")
+  if [[ "$allow_insecure_http" == 1 ]]; then
     args+=(--allow-insecure-http)
   fi
 fi

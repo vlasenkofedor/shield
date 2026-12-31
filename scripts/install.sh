@@ -50,6 +50,70 @@ unit_enabled_state() {
   printf '%s' "$state"
 }
 
+read_legacy_ebpf_mode() {
+  local config_dir="$1"
+  local env_file="$2"
+  local dir_uid dir_mode file_uid file_mode
+  local line_no=0 ebpf_seen=0 ebpf_val="__UNSET__"
+  local raw_line line key val
+
+  [[ -d "$config_dir" && ! -L "$config_dir" ]] \
+    || die "unsafe config directory: $config_dir must be a real directory (not a symlink); fix permissions and re-run"
+  dir_uid="$(stat -c '%u' "$config_dir")"
+  dir_mode="$(stat -c '%a' "$config_dir")"
+  [[ "$dir_uid" == "0" ]] \
+    || die "unsafe ownership on $config_dir (uid=$dir_uid, expected root/0); fix with chown root:shield-agent $config_dir"
+  (( (8#$dir_mode & 0022) == 0 )) \
+    || die "unsafe permissions on $config_dir (mode=$dir_mode, must not be group/world-writable); fix with chmod 0750 $config_dir"
+
+  [[ -f "$env_file" && -r "$env_file" && ! -L "$env_file" ]] \
+    || die "cannot determine previous agent mode: $env_file is missing, unreadable, or a symlink; inspect config manually and re-run"
+  file_uid="$(stat -c '%u' "$env_file")"
+  file_mode="$(stat -c '%a' "$env_file")"
+  [[ "$file_uid" == "0" ]] \
+    || die "unsafe ownership on $env_file (uid=$file_uid, expected root/0); fix with chown root:shield-agent $env_file"
+  (( (8#$file_mode & 0137) == 0 )) \
+    || die "unsafe permissions on $env_file (mode=$file_mode, must be root-owned and not group-writable, world-accessible, or executable; expected 0640 or 0600); fix with chmod 0640 $env_file"
+
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line_no=$((line_no + 1))
+    line="${raw_line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]]; then
+      continue
+    fi
+    if [[ ! "$line" =~ ^[[:space:]]*([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then
+      die "unsafe or invalid syntax in $env_file at line $line_no (expected plain KEY=VALUE without shell syntax); fix $env_file manually before upgrading"
+    fi
+    key="${BASH_REMATCH[1]}"
+    val="${BASH_REMATCH[2]}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    elif [[ "$val" == *\"* || "$val" == *\'* ]]; then
+      die "unmatched or embedded quotes in $env_file at line $line_no; fix $env_file manually before upgrading"
+    fi
+
+    # shellcheck disable=SC2016
+    if [[ "$val" == *'$('* || "$val" == *'${'* || "$val" == *'`'* || "$val" == *';'* || "$val" == *'|'* || "$val" == *'&'* || "$val" == *'<'* || "$val" == *'>'* || "$val" == *\"* || "$val" == *\'* ]]; then
+      die "executable or shell syntax rejected in $env_file at line $line_no; remove shell expressions from $env_file before upgrading"
+    fi
+
+    if [[ "$key" == "SHIELD_EBPF" ]]; then
+      ebpf_seen=$((ebpf_seen + 1))
+      if (( ebpf_seen > 1 )); then
+        die "duplicate SHIELD_EBPF declaration in $env_file at line $line_no; keep at most one explicit SHIELD_EBPF=0 or SHIELD_EBPF=1 before upgrading"
+      fi
+      ebpf_val="$val"
+    fi
+  done < "$env_file"
+
+  printf '%s' "$ebpf_val"
+}
+
 role="hub"
 version="latest"
 while (($#)); do
@@ -88,7 +152,7 @@ case "${ID:-}" in
   *) die "supported distributions: Debian and Ubuntu (detected ${ID:-unknown})" ;;
 esac
 command -v systemctl >/dev/null || die "systemd is required"
-for command_name in curl tar sha256sum awk getent groupadd useradd install grep; do
+for command_name in curl tar sha256sum awk getent groupadd useradd install grep stat; do
   command -v "$command_name" >/dev/null || die "required command not found: $command_name"
 done
 
@@ -228,12 +292,7 @@ else
   systemctl is-active --quiet "$AGENT_SERVICE_NAME" && legacy_active=1 || true
 
   env_file="$AGENT_CONFIG_DIR/agent.env"
-  [[ -f "$env_file" && -r "$env_file" && ! -L "$env_file" ]] \
-    || die "cannot determine previous agent mode: $env_file is missing or not a regular file; stop $AGENT_SERVICE_NAME, inspect config, and re-run"
-
-  # shellcheck disable=SC2016
-  legacy_ebpf="$(env -i bash -c 'set -e; source "$1"; printf "%s" "${SHIELD_EBPF-__UNSET__}"' _ "$env_file" 2>/dev/null)" \
-    || die "could not parse $env_file; fix syntax errors before upgrading"
+  legacy_ebpf="$(read_legacy_ebpf_mode "$AGENT_CONFIG_DIR" "$env_file")"
   case "$legacy_ebpf" in
     __UNSET__|""|1)
       target_service="$AGENT_EBPF_SERVICE_NAME"
