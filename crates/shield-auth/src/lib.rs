@@ -1580,6 +1580,7 @@ mod tests {
         let tmp_blocker = dir.join("auth_state.v1.tmp");
         std::fs::create_dir(&tmp_blocker).unwrap();
         let audit_len_before = a2.audit_entries().len();
+        let audit_hash_before = a2.audit_prev_hash;
         assert_eq!(
             a2.login("admin", "RotatedStrong#2026", "127.0.0.1", 3010)
                 .unwrap_err(),
@@ -1591,6 +1592,10 @@ mod tests {
             "failed login must roll back in-memory LOGIN_OK audit entry"
         );
         assert_eq!(
+            a2.audit_prev_hash, audit_hash_before,
+            "failed login must restore the audit-chain tip"
+        );
+        assert_eq!(
             a2.logout(&s2.token, 3011).unwrap_err(),
             AuthError::PersistenceError
         );
@@ -1599,12 +1604,33 @@ mod tests {
             audit_len_before,
             "failed logout must roll back in-memory LOGOUT audit entry"
         );
+        assert_eq!(
+            a2.audit_prev_hash, audit_hash_before,
+            "failed logout must restore the audit-chain tip"
+        );
         assert!(
             a2.validate_session(&s2.token, 3012, false).is_ok(),
             "failed logout must roll back session atomically for retry"
         );
         std::fs::remove_dir(&tmp_blocker).unwrap();
+        let previous_hash = a2.audit_prev_hash;
         assert!(a2.logout(&s2.token, 3013).unwrap());
+        let expected_event =
+            b"{\"ts\":3013,\"actor\":\"admin\",\"action\":\"LOGOUT\",\"target\":\"admin\"}";
+        let mut expected_chain_input =
+            Vec::with_capacity(previous_hash.len() + expected_event.len());
+        expected_chain_input.extend_from_slice(&previous_hash);
+        expected_chain_input.extend_from_slice(expected_event);
+        let expected_hash = sha256(&expected_chain_input);
+        assert_eq!(a2.audit_prev_hash, expected_hash);
+        assert!(
+            a2.audit_entries()
+                .last()
+                .is_some_and(|entry| entry.contains(&format!(
+                    "\"chain_hash\":\"{}\"",
+                    hex_encode(&expected_hash)
+                )))
+        );
         assert_eq!(
             a2.validate_session(&s2.token, 3014, false).unwrap_err(),
             AuthError::Unauthorized

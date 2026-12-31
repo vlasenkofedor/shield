@@ -1288,4 +1288,93 @@ mod tests {
         c8.read_to_string(&mut r8).unwrap();
         assert!(r8.contains("401 Unauthorized"));
     }
+
+    #[test]
+    fn test_login_and_logout_return_500_when_audit_persistence_fails() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "shield_ws_persistence_{}_{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let (auth, bootstrap_password) =
+            AuthEngine::load_or_bootstrap(&state_dir, 100, unix_now()).unwrap();
+        let bootstrap_password = bootstrap_password.expect("first boot password");
+        let server =
+            OfflineWsServer::start_secured("127.0.0.1:0", "<html>SECRET</html>".to_string(), auth)
+                .unwrap();
+        let request = |raw: &str| {
+            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        let tmp_blocker = state_dir.join("auth_state.v1.tmp");
+        std::fs::create_dir(&tmp_blocker).unwrap();
+
+        let login_body =
+            format!("{{\"username\":\"admin\",\"password\":\"{bootstrap_password}\"}}");
+        let failed_login = request(&format!(
+            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        ));
+        assert!(failed_login.contains("500 Internal Server Error"));
+        assert!(failed_login.contains("login_audit_persistence_failed"));
+        {
+            let auth = server.state.auth.as_ref().unwrap().lock().unwrap();
+            assert!(!auth
+                .audit_entries()
+                .iter()
+                .any(|entry| entry.contains("\"action\":\"LOGIN_OK\"")));
+        }
+
+        std::fs::remove_dir(&tmp_blocker).unwrap();
+        let login = request(&format!(
+            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        ));
+        assert!(login.contains("200 OK"));
+        let cookie = login
+            .lines()
+            .find(|line| line.starts_with("Set-Cookie: shield_session="))
+            .and_then(|line| line.strip_prefix("Set-Cookie: shield_session="))
+            .and_then(|value| value.split(';').next())
+            .expect("session cookie");
+        let csrf = extract_json_str(&login, "csrf").expect("csrf token");
+        let change_body = format!(
+            "{{\"old_password\":\"{bootstrap_password}\",\"new_password\":\"NewStrongPass#2026\"}}"
+        );
+        let changed = request(&format!(
+            "POST /api/change-password HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie}\r\nX-CSRF-Token: {csrf}\r\nContent-Length: {}\r\n\r\n{}",
+            change_body.len(),
+            change_body
+        ));
+        assert!(changed.contains("200 OK"));
+
+        std::fs::create_dir(&tmp_blocker).unwrap();
+        let failed_logout = request(&format!(
+            "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(failed_logout.contains("500 Internal Server Error"));
+        assert!(failed_logout.contains("logout_audit_persistence_failed"));
+        let session_after_failure = request(&format!(
+            "GET /api/me HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie}\r\n\r\n"
+        ));
+        assert!(session_after_failure.contains("200 OK"));
+
+        std::fs::remove_dir(&tmp_blocker).unwrap();
+        let logout = request(&format!(
+            "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie}\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(logout.contains("200 OK"));
+        let session_after_logout = request(&format!(
+            "GET /api/me HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: shield_session={cookie}\r\n\r\n"
+        ));
+        assert!(session_after_logout.contains("401 Unauthorized"));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
 }

@@ -1,0 +1,20 @@
+[Unit]
+Description=SHIELD-Prime Hub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=shield
+Group=shield
+ExecStart=/usr/local/bin/shield-cli hub --bind 127.0.0.1:8787 /var/lib/shield/data
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/shield/data
+
+[Install]
+WantedBy=multi-user.target

@@ -415,10 +415,70 @@ SHIELD_RANDOM_BOOTSTRAP=1 ./target/release/shield-cli hub --bind 0.0.0.0:8787 /v
 
 ## 🚀 Quick Start
 
+### Install and start the Hub (Debian/Ubuntu, x86_64/arm64)
+
+After a tagged GitHub release is published, install the latest Hub and start its
+systemd service with one command:
+
+```bash
+(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role hub)
+```
+
+The installer checks the downloaded binary and unit against `SHA256SUMS`, creates
+the `shield` system user and private data directory, and starts the Hub on
+`127.0.0.1:8787`. To pin a release, append `--version vX.Y.Z` after `--role hub`.
+Read the first-run admin secret with
+`sudo cat /var/lib/shield/data/bootstrap.secret`. Put a TLS reverse proxy in front
+of the loopback listener for remote access. Public releases also receive GitHub
+build provenance attestations; private repositories can enable them on GitHub
+Enterprise by setting the `SHIELD_ATTEST_PRIVATE` repository variable to `true`.
+Users can verify a downloaded binary with
+`gh attestation verify <binary> -R vlasenkofedor/shield`. The installer checks
+SHA-256 sums; it does not verify the provenance attestation automatically.
+
+### Установка Hub через curl
+
+- **Поддерживаемые системы и архитектуры:** Debian / Ubuntu, `x86_64` (`amd64`) и `aarch64` (`arm64`).
+- **Требования:** `root` / `sudo`, `systemd`, `curl`.
+- **Область действия:** `scripts/install.sh` сейчас устанавливает **только Hub** (`--role hub`); установка удалённого агента с invite/enroll-токеном в этот установщик не входит.
+
+**Установка последней версии (`latest`):**
+```bash
+(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/latest/download/install.sh && sudo bash "$tmp" --role hub)
+```
+
+**Установка закреплённого релиза (`v0.1.0`):**
+```bash
+(tmp="$(mktemp)" && trap 'rm -f "$tmp"' EXIT && curl -fsSL -o "$tmp" https://github.com/vlasenkofedor/shield/releases/download/v0.1.0/install.sh && sudo bash "$tmp" --role hub --version v0.1.0)
+```
+
+**Что делает установщик:**
+- Скачивает архив `shield-cli-linux-<arch>-gnu.tar.gz`, `shield-hub.service` и `SHA256SUMS`, сверяет контрольные суммы через `sha256sum --check` до установки.
+- Создаёт системного пользователя `shield` (`/usr/sbin/nologin`), защищённые каталоги `/var/lib/shield` и `/var/lib/shield/data` (`0700`), устанавливает `/usr/local/bin/shield-cli` (`0755`) и запускает `systemd`-сервис `shield-hub.service`.
+
+**Проверка работы сервиса:**
+```bash
+sudo systemctl status shield-hub.service
+sudo journalctl -u shield-hub.service -f
+curl -fsSI http://127.0.0.1:8787/login
+```
+
+**Первый вход, сеть и проверка provenance:**
+- Прочитайте одноразовый пароль администратора (создаётся только при первом запуске):
+  ```bash
+  sudo cat /var/lib/shield/data/bootstrap.secret
+  ```
+  Откройте `http://127.0.0.1:8787/login` (логин `admin`) и **сразу смените пароль** на `/change-password` — после смены `bootstrap.secret` удаляется автоматически.
+- По умолчанию Hub слушает только loopback **`127.0.0.1:8787`**. Для удалённого доступа разместите перед ним TLS reverse proxy (`nginx` / `Caddy` / `Envoy`).
+- Установщик проверяет `SHA256SUMS`, но **сам не проверяет GitHub provenance attestation автоматически**. Чтобы проверить подлинность сборки бинарника вручную, выполните:
+  ```bash
+  gh attestation verify /usr/local/bin/shield-cli -R vlasenkofedor/shield
+  ```
+
 > **Note:** This repository contains the open-source Rust engine, compilers, sensors, and UI. Pre-trained model weights (`.shld` / `.bin`) and training datasets are excluded from Git; generate your own Ed25519 keys and compile YARA/Sigma/Suricata rule packs locally:
 
 ```bash
-# 1. Build & run the full workspace test suite (32/32 tests)
+# 1. Build & run the full workspace test suite (35 tests)
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --release --workspace
 cargo build --release -p shield-cli
@@ -443,6 +503,17 @@ cargo build --release -p shield-cli
 # 7. Multi-host LAN / Air-Gapped Hub + Agents (or via Docker Compose)
 ./target/release/shield-cli hub --bind 0.0.0.0:8787 ./hub_data
 ./target/release/shield-cli watch --ship-to 10.0.1.10:8787 --tag prod-node-01 --cycles 0 <bytescope.shld> ./watch_in ./watch_out
+docker compose up -d --build
+```
+
+Compose keeps Hub state in the `shield-prime-hub-data` named volume. If upgrading
+an older Compose deployment that used `./data/hub`, copy that directory into the
+volume before the first startup with the new Compose file:
+
+```bash
+docker compose down
+docker volume create shield-prime-hub-data
+docker run --rm -v "$PWD/data/hub:/from:ro" -v shield-prime-hub-data:/to debian:bookworm-slim sh -c 'cp -a /from/. /to/ && chown -R 10001:10001 /to'
 docker compose up -d --build
 ```
 

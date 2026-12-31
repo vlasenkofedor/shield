@@ -10,7 +10,8 @@ RUN cargo build --release --locked -p shield-cli
 
 # Stage 2: Minimal non-root runtime image
 FROM debian:bookworm-slim AS runtime
-RUN useradd --system --uid 10001 --create-home shield && \
+RUN groupadd --system --gid 10001 shield && \
+    useradd --system --uid 10001 --gid shield --create-home shield && \
     mkdir -p /var/lib/shield/data /var/lib/shield/watch_in && \
     chown -R shield:shield /var/lib/shield
 

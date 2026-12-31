@@ -15,6 +15,11 @@ jobs:
           components: rustfmt, clippy
       - name: Check formatting
         run: cargo fmt --all -- --check
+      - name: Check deployment assets
+        run: |
+          bash -n scripts/install.sh
+          scripts/install.sh --help >/dev/null
+          docker compose config >/dev/null
       - name: Clippy (strict)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests (clean clone with loopback)
