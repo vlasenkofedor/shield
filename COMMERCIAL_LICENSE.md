@@ -1,18 +1,34 @@
 # Commercial & Government Licensing — SHIELD-Prime
 
-**SHIELD-Prime** is dual-licensed:
+This page describes possible commercial arrangements. It is not a signed license agreement or a statement that SHIELD-Prime is certified for a regulated or classified environment. The parties must set the actual rights and scope in a written commercial agreement.
 
-1. **Free for Private Individuals & Non-Commercial Research:**
-   Available free of charge under the **PolyForm Noncommercial License 1.0.0** (see [`LICENSE`](LICENSE)).
+## Who needs a commercial license
 
-2. **Paid Commercial / Enterprise / Government License:**
-   Any use by a **commercial entity, business, bank/FinTech, managed security provider (MSSP), or government / public-sector organization** requires a separate paid Commercial License.
+Use by a commercial entity, bank or FinTech, managed security provider, government body, or other public-sector organization requires a separate paid commercial license. Private individual and non-commercial research use is available under the [PolyForm Noncommercial License 1.0.0](LICENSE).
 
-## What a Commercial License Includes
-- Production deployment rights across corporate, banking, or government infrastructure
-- Custom `Ed25519` root key provisioning & signed `.shld v3` model / rule packs (`UState`, `ByteScope`, `Norm-Sieve`)
-- Dedicated support for air-gapped environments, SIEM/SOAR integration (`SARIF 2.1.0`, `CEF`, `ECS 8.11`), and Linux CO-RE eBPF deployment
+## Possible delivery models
 
-## Contact for Commercial & Government Licensing
-- **GitHub:** https://github.com/vlasenkofedor/shield
+The preferred starting point is a paid, time-limited pilot on a defined, non-critical environment. If the customer approves a production deployment after its own review, the purchase can be structured as a perpetual on-premises license for a named organization or site, with an explicit endpoint limit and release scope.
+
+A perpetual license can include a stated period of security updates and support. Any renewal, support hours, response targets, and custom work must be agreed separately. The agreement can grant ongoing use of the last covered release after the update and support term ends; without renewal, no later updates or support are provided unless the agreement says otherwise.
+
+A fixed-version license without updates or support can also be agreed for customers who will maintain the deployment themselves. It should not be treated as a supported or maintained security product after the delivered version.
+
+For customers who need ongoing deployment and support, a reseller or security integrator can contract for the license and take responsibility for the agreed customer-facing services.
+
+## Current product scope and boundaries
+
+- The current Hub and `--live-linux` workflow target Linux. The live host sensor uses periodic user-space polling. The repository contains companion CO-RE eBPF source, but the CLI does not load it automatically; eBPF deployment is not included by default.
+- Current Linux release binaries target Debian and Ubuntu on `x86_64` and `aarch64`. Confirm compatibility with the customer's exact OS image and workload during evaluation.
+- Supported outputs and integrations are limited to the formats documented in the README. Custom SIEM/SOAR connectors, air-gapped packaging, training, installation, and other engineering work require separate scope and acceptance criteria.
+- Standardized cryptographic algorithms and successful tests do not constitute FIPS 140-3 validation, a regulatory certification, or approval for classified systems.
+- SHIELD-Prime is not represented as preventing all compromise, detecting every attack, or replacing an EDR, SIEM, SOC, or incident-response capability.
+
+## What the written agreement must specify
+
+Each quote and agreement should state the licensee, sites and endpoint limit, permitted deployment, licensed release, update term, support hours and response targets, installation and integration work, acceptance criteria, fees, and any exclusions. No unlimited support, 24/7 SLA, custom integration, or eBPF deployment is included unless it is expressly written into the agreement.
+
+## Contact
+
+- **GitHub:** <https://github.com/vlasenkofedor/shield>
 - **Maintainer:** Fedor Vlasenko

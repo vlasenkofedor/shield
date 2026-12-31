@@ -8,17 +8,17 @@
 
 <h1 align="center">🛡️ SHIELD-Prime</h1>
 <p align="center">
-  <strong>Autonomous CPU-First EDR / NDR / Binary Security Engine</strong><br/>
-  ⚡ Zero External Rust Dependencies &bull; 🔒 Air-Gapped &amp; Offline-First &bull; 🔐 Ed25519 Signed &bull; 🧠 ARM64 NEON INT8
+  <strong>Offline-Capable Linux Monitoring & Artifact Analysis Toolkit</strong><br/>
+  ⚡ No External Rust Crates &bull; 🔒 Local-First Operation &bull; 🔐 Ed25519-Signed Bundles &bull; 🧠 ARM64 NEON INT8
 </p>
 
 ---
 
 ## 📋 Executive Technical Overview
 
-**SHIELD-Prime** is a self-contained, deterministic, CPU-first cybersecurity engine written in pure Rust (`0` external crate dependencies, `Rust 1.88+`). It is engineered for **high-assurance, air-gapped, and resource-constrained environments** where cloud-dependent EDR/XDR agents, heavyweight JVM/Elastic stacks, or unverified third-party dependency trees are unacceptable.
+**SHIELD-Prime** is a Rust toolkit for Linux host telemetry, local artifact analysis, rule processing, and event export (`0` external Rust crate dependencies, `Rust 1.88+`). The Hub runs on customer infrastructure without a hosted control plane. Offline and air-gapped operation, security efficacy, and production suitability must be validated in the target environment.
 
-Instead of deploying fragmented tools for network intrusion detection, host telemetry, log correlation, and binary malware triage, **SHIELD-Prime** unifies **Network + Host + Binary + Neural Novelty** inside a single self-contained binary (`shield-cli`), paired with an offline SOC dashboard over a local `127.0.0.1` RFC 6455 WebSocket stream (plus a companion **Quasar + TypeScript + Chart.js** UI in `ui/`).
+The `shield-cli` combines parsers and analysis paths for network data, Linux host signals, and file artifacts, with a local Hub dashboard over a `127.0.0.1` RFC 6455 WebSocket stream (plus a companion **Quasar + TypeScript + Chart.js** UI in `ui/`). It is intended to complement a customer's existing security controls until its behavior has been validated for a specific role.
 
 ```mermaid
 flowchart LR
@@ -29,7 +29,7 @@ flowchart LR
   end
 
   subgraph Stage01["⚡ Stage 0-1: Deterministic & L3 Sieve"]
-    T0["Tier-0 Invariants (5.3 ns/ev)"]
+    T0["Tier-0 Invariants"]
     SHRL["SHRL v2 (YARA / Sigma / Suricata)"]
     XOR["8 MiB Xor8 Sieve + 256B SoA Passport"]
   end
@@ -58,36 +58,37 @@ flowchart LR
 
 ---
 
-## 🏛️ Recommended Sectors & Production Use Cases
+## 🧭 Evaluation Scenarios and Current Scope
 
-### 🏦 1. Banking, Payment Gateways & FinTech
-- **Where to deploy:** Core payment switches, SWIFT / ISO-20022 gateways, HSM/PKI signing enclaves, card-processing backbones, and isolated clearing networks.
+The scenarios below are starting points for controlled evaluation, not claims of certification or proven suitability for critical production systems. The current release focuses on Linux host telemetry, local artifact analysis, rule processing, and event export. Validate detection quality, operational impact, scale, and compatibility in the buyer's own environment before production use.
+
+### 🏦 1. Banking & FinTech
+- **Pilot scope:** A non-critical Linux segment or CI artifact-scanning workflow. Do not start with payment processing, SWIFT, HSM/PKI, or clearing systems; those require separate architecture, security, and operational approval.
 - **Technical fit:**
-  - **Zero supply-chain bloat:** `0` external Rust crates eliminates third-party transitive vulnerability exposure.
-  - **Offline cryptographic integrity:** All models and rule packs are distributed as `.shld v3` bundles signed with **RFC 8032 `Ed25519`** + **FIPS 180-4 `SHA-256`**, verified using an explicit offline 32-byte public key (`--key <pub.hex>`) with atomic A/B rollback (`SlotRegistry`).
-  - **Compliance & Forensics:** Every alert is appended to a tamper-evident **SHA-256 hash-chained ledger** (`incidents.chain.jsonl`) and exported in **CEF Syslog** (ArcSight/QRadar) and **ECS 8.11** (Elastic/Wazuh).
+  - **Rust dependency surface:** The workspace currently has no external Rust crates. This reduces third-party Rust library exposure but does not remove risks in the compiler, toolchain, operating system, CI, or build process.
+  - **Bundle integrity:** Model and rule `.shld v3` bundles can be signed with **RFC 8032 `Ed25519`** and verified with an explicit public key (`--key <pub.hex>`); the `SlotRegistry` supports atomic A/B rollback.
+  - **Event export:** CEF Syslog and ECS 8.11 output are available. The hash-chained incident file supports integrity checks; use an independently retained chain-head checkpoint and separately controlled storage to detect truncation or a complete rewrite.
 
 ### 🏛️ 2. Government, Defense & Sovereign Infrastructure
-- **Where to deploy:** Classified air-gapped networks, diplomatic/state registries, sovereign cloud nodes, and zero-trust jump hosts.
+- **Pilot scope:** A non-classified, non-critical Linux environment. Classified and specially regulated systems require the customer's authorization, security review, and deployment validation; SHIELD-Prime is not presented as certified for those environments.
 - **Technical fit:**
-  - **100% Air-Gapped Operation:** No external DNS, no cloud telemetry, and no CDN assets in the local SOC UI.
-  - **Fail-Safe Guardrail (`C-05`):** Autonomous enforcement (`StrictOffline`) automatically degrades to `AlertOnly` if `telemetry_gap == true` or `evidence_quality < 0.70`, preventing blind self-DoS on critical state systems.
+  - **Local operation:** The Hub can run on customer infrastructure without a hosted control plane. Verify network dependencies and offline update procedures in the target environment before describing a deployment as air-gapped.
+  - **Policy guardrail (`C-05`):** `StrictOffline` falls back to `AlertOnly` when telemetry is incomplete or evidence quality is below the configured threshold. This is a policy behavior, not a guarantee against operational impact.
 
 ### 🏭 3. Critical Infrastructure, Energy & OT/ICS Edge
-- **Where to deploy:** Substation gateways, industrial Linux appliances, SCADA data diodes, and remote telemetry concentrators.
-- **Technical fit:**
-  - **Ultra-low footprint:** `Tier-0` rules execute in **`5.3 ns/event`**, `Benign Novelty AE` in **`1.41 µs/event`**, and `UState Goose-µCell v3 INT8` occupies **`138.8 KiB`**.
-  - **Bounded Memory Ring:** `BoundedTelemetryRing` prevents OOM under telemetry bursts while explicitly flagging `telemetry_gap` and `clock_skew_detected`.
+SHIELD-Prime has not been validated for OT/ICS production environments. Consider only lab or simulation evaluation until target hardware, failure behavior, and integration have been tested with the operator.
 
 ### ⚙️ 4. DevSecOps & CI/CD Software Supply Chain
-- **Where to deploy:** Build runners, air-gapped artifact registries, and pre-release signing pipelines.
+- **Pilot scope:** Local artifact scanning in a build or pre-release workflow. Validate rules and SARIF results against the organization's own corpus before using them as a release gate.
 - **Technical fit:**
-  - **4-Contour Gate (`scan-dir`):** Scans `21` executables (`19 MB`) in **`218.5 ms`**, combining `ELF`/`PE`/`Mach-O` structural inspection (`W+X` segments, linked symbols), `YARA` rules, `8 MiB Xor8` sieve, `NEON INT8` scoring, and `localize_hotspots` byte-offset pinpointing with **SARIF 2.1.0** output.
+  - **`scan-dir`:** Combines `ELF`/`PE`/`Mach-O` structural inspection, YARA rules, scoring, and byte-offset localization with **SARIF 2.1.0** output. Example benchmark figures are microbenchmarks, not an end-to-end performance or detection guarantee.
 
 ### 🔍 5. SOC / Blue Team & Incident Response Triage
-- **Where to deploy:** Forensic workstations, offline `pcap`/`Zeek`/`auditd` replay rigs, and rapid malware triage.
+- **Pilot scope:** Forensic workstations and offline `pcap`/`Zeek`/`auditd` replay for analyst triage.
 - **Technical fit:**
   - **Unified Rule Pack (`SHRL v2`):** Compile and merge **YARA** (`.yar`), **Sigma** (`.yml`), and **Suricata** (`.rules`) into a single signed `.shld v3` bundle (`compile-rules`, `merge-rules`).
+
+**Assurance boundary:** CI, container, and installation checks validate the tested software paths and supported packaging. They are not an independent penetration test, an efficacy study against real attacks, a regulatory certification, or proof that the product replaces an EDR/SIEM or security operations team.
 
 ---
 
@@ -97,7 +98,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **⚡ Core Routing & State** | `shield-core` | `256B` SoA Entity Passport (`Score-Before-Update`), `Slow State` quarantine, `EsdrRouter`, L3 `XorSieve` (`Xor8`) |
 | **📜 Multi-Syntax Rules** | `shield-rules` | Built-in `Tier0RuleEngine` + `SHRL v2` compiler: **YARA** (`wide`, `nocase`, `??` wildcards, `/regex/i`), **Suricata** (`content`, `|hex|`, `nocase`, `pcre`), **Sigma** (`|re`, `|startswith`, `|endswith`, `|contains`) |
-| **📡 Stream Ingest** | `shield-ingest` | Zero-dep `libpcap`, `Zeek TSV`, and `JSONL` flow parsers mapped to `UState` feature vectors |
+| **📡 Stream Ingest** | `shield-ingest` | No-external-crate `libpcap`, `Zeek TSV`, and `JSONL` flow parsers mapped to `UState` feature vectors |
 | **🐧 Linux Sensors** | `shield-sensors-linux` | `BoundedTelemetryRing`, `auditd` (`execve`/`execveat`), `/proc/<pid>/stat`, `AF_PACKET` decoder, companion CO-RE eBPF C source (`ebpf/shield_probe.bpf.c`) |
 | **🧠 Neural Core** | `shield-ustate` | `Goose-µCell v3` (`138.8 KiB`), `Goose Core v5` (`1.34 MiB`, `INT8`), `Benign Novelty AE` |
 | **🔬 Binary Inspector** | `shield-bytescope` | `ELF32/64`, `PE32+`, `Mach-O64/Fat` parser, `INT8` classifier, `localize_hotspots` sliding-window scanner |
@@ -108,28 +109,28 @@ flowchart LR
 
 ---
 
-## 🚨 How Detection Triggers & Response Output
+## 🚨 How Signals Are Scored & Policy Responses Are Emitted
 
-Every event, network flow, or binary artifact passes through a deterministic, fail-safe pipeline before any policy action is emitted:
+Each supplied event, network flow, or binary artifact passes through deterministic scoring and policy evaluation before a configured policy action is emitted. The quality of the result depends on the input signals, rules, and deployment configuration:
 
 ### 1. Multi-Stage Trigger Pipeline
-1. **⚡ Stage 0 — Deterministic Tier-0 & External `SHRL v2` Rules (`5.3 ns/event`):**
-   - **Network:** Flags `SYN+FIN` scans, UDP amplification (`>30x`), high-entropy DNS tunnels, periodic `QUIC/TLS` C2 beacons, and compiled **Suricata** rules.
-   - **Host:** Flags `nginx->bash`, `memfd_create` execution, `/etc/shadow` reads, `/etc/ld.so.preload` writes, `ptrace` attaches, container `insmod`, and compiled **Sigma** rules.
-   - **Binary:** Parses `ELF`/`PE`/`Mach-O` headers (`W+X` segments, Shannon entropy `> 7.25`, null-delimited linked symbols) and compiled **YARA** rules.
+1. **⚡ Stage 0 — Deterministic Tier-0 & External `SHRL v2` Rules:**
+   - **Network:** Rules can flag patterns such as `SYN+FIN`, UDP amplification (`>30x`), high-entropy DNS tunnels, periodic `QUIC/TLS` C2 beacons, and compiled **Suricata** signatures.
+   - **Host:** Rules can flag patterns such as `nginx->bash`, `memfd_create` execution, `/etc/shadow` reads, `/etc/ld.so.preload` writes, `ptrace` attaches, container `insmod`, and compiled **Sigma** rules.
+   - **Binary:** Parses `ELF`/`PE`/`Mach-O` headers (`W+X` segments, Shannon entropy `> 7.25`, null-delimited linked symbols) and applies compiled **YARA** rules.
 2. **📦 Stage 1 — L3 `Xor8` Sieve & `256B` Entity Passport (`Score-Before-Update`):**
-   - Known-clean chunks/flows are skipped at memory bandwidth (`~1.92B ops/s`).
+   - Chunks and flows that match the configured Xor8 filter are skipped (`~1.92B ops/s` in the listed microbenchmark); this is not a claim that all skipped input is benign.
    - Each process or flow updates its `256B` SoA state only *after* scoring; anomaly storms are damped by `EsdrRouter` and `Slow State` quarantine.
 3. **🧠 Stage 2 & 3 — `INT8` Neural Scoring & Hotspot Localization:**
-   - `UState` (`Goose-µCell v3/v5` + `Benign Novelty AE`) catches zero-day behavioral drift and encrypted C2 without signatures.
-   - `ByteScope` scores binary feature vectors (`14.73 µs/binary` on ARM64 NEON) and runs `localize_hotspots` (512-byte sliding window) to pinpoint exact byte offsets (`artifact_offset`) of packed or shellcode-like blocks.
+   - `UState` (`Goose-µCell v3/v5` + `Benign Novelty AE`) scores supplied telemetry features for learned patterns and novelty. This does not establish detection of zero-day vulnerabilities or encrypted C2 in real environments.
+   - `ByteScope` scores binary feature vectors (`14.73 µs/binary` in the ARM64 NEON microbenchmark below) and runs `localize_hotspots` (512-byte sliding window) to pinpoint exact byte offsets (`artifact_offset`) of packed or shellcode-like blocks.
 
-### 2. Policy Evaluation & `C-05` Safety Guardrail
+### 2. Policy Evaluation & `C-05` Guardrail
 `PolicyEngine` evaluates the resulting `EvidenceBundle` (`severity`, `confidence`, `novelty`, `evidence_quality`, `telemetry_gap`):
 
 | Mode | Condition | Emitted `PolicyAction` |
 | :--- | :--- | :--- |
-| **Any mode** | `telemetry_gap == true` **or** `effective_evidence_quality() < 0.70` | **`AlertOnly`** *(C-05 fail-safe: never blocks blind)* |
+| **Any mode** | `telemetry_gap == true` **or** `effective_evidence_quality() < 0.70` | **`AlertOnly`** *(C-05 fallback when evidence is incomplete)* |
 | `ObserveOnly` *(default)* | Any severity (unless `auto_response_enabled && Critical && conf >= 0.95`) | **`AlertOnly`** *(or `QuarantineRequested`)* |
 | `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on network flow (`SURICATA:` / `T1071`) | **`DropFlow`** |
 | `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on host process | **`KillProcess`** |
@@ -154,7 +155,7 @@ When triggered, `shield-cli` simultaneously emits:
    {"ecs":{"version":"8.11"},"event":{"kind":"alert","module":"shield_prime","id":"SHLD-WATCH-1","severity":10,"risk_score":93.40},"message":"Watch scan 01_reverse_shell.log (Unknown, 45B, yara/sigma/suricata=1, caps=0)","shield":{"model":"bytescope_elf_native_int8_v1","schema":"shield.event.v1","confidence":0.9200,"novelty":0.0000,"evidence_quality":1.0000,"telemetry_gap":false,"graph_truncated":false},"threat":{"technique":{"id":["T1059.004"]}}}
    ```
 3. **🔗 SHA-256 Hash-Chained Audit Ledger (`incidents.chain.jsonl`):**
-   Every incident links `SHA-256(prev_chain_hash || ecs_json)` so offline tampering with historical alerts is immediately detectable.
+   Each incident links `SHA-256(prev_chain_hash || ecs_json)`. A verifier can check chain integrity; detecting truncation or a complete rewrite also requires an independently retained chain-head checkpoint. An operator with write access to the whole file could recompute the chain, so use separately controlled log storage for stronger retention guarantees.
 4. **📑 SARIF 2.1.0 & CEF Syslog:**
    Standard `SARIF 2.1.0` reports for CI/CD gates (`scan` / `scan-dir` / `triage`) and `CEF:0|SHIELD|SHIELD-Prime|...` lines for ArcSight/QRadar/Wazuh ingestion.
 
@@ -162,7 +163,7 @@ When triggered, `shield-cli` simultaneously emits:
 
 ## 📊 Measured Performance Benchmarks
 
-All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` with SIMD NEON intrinsics, `--release`, `0` external Rust dependencies). On `x86_64`, the engine executes portable scalar loops (see the Linux `x86_64` verification table below).
+These are kernel-level microbenchmarks measured on **1 CPU core** (`Apple M4 Max`, `aarch64` with SIMD NEON intrinsics, `--release`, `0` external Rust dependencies). They do not represent end-to-end pipeline throughput, production capacity, or a service-level guarantee. Validate performance on the target hardware and workload. On `x86_64`, the engine executes portable scalar loops (see the Linux `x86_64` verification table below).
 
 | Engine / Stage | Footprint | Latency / Event | Throughput (1 Core) | Numerical Parity (`PyTorch <-> Rust`) |
 | :--- | :---: | :---: | :---: | :--- |
@@ -173,23 +174,25 @@ All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` 
 | **`ByteScope ELF INT8` (`NEON`)** | `172.4 KiB` | **`14.73 µs / binary`** | **`~67,869 bin/s`** | `mean_diff = 0.000164`, `max_diff = 0.0022` |
 | **`UState Core v5 INT8` (`NEON`)** | `1.34 MiB` | **`108.06 µs / event`** | **`~9,254 ev/s`** | `mean_diff = 0.000223`, `max_diff = 0.0132` |
 
-### Adversarial Coverage (`shield-cli bench-vs`)
-- **🌐 Network (`5` scenarios: `SYN+FIN`, UDP amp, DNS tunnel, `QUIC C2` beacon, zero-day):** `5 / 5 (100%)` vs `2 / 5 (40%)` for signature-only baseline (`novelty_score = 6.5668` on zero-day flow).
-- **🖥️ Host (`6` ATT&CK scenarios):** `6 / 6 (100%)`.
-- **📦 Binary (`2` scenarios: `W+X` stripped `ELF64` + packed blob):** `2 / 2 (100%)`.
+### Synthetic Scenario Checks (`shield-cli bench-vs`)
+
+The following are project-defined test scenarios, not real-world attack coverage, independent validation, or a measured detection rate. The network suite includes an unseen synthetic flow; this does not demonstrate detection of an unknown vulnerability.
+- **🌐 Network (`5` synthetic scenarios: `SYN+FIN`, UDP amp, DNS tunnel, `QUIC C2` beacon, unseen flow):** matched `5 / 5` in this test run; the signature-only baseline matched `2 / 5`.
+- **🖥️ Host (`6` ATT&CK-inspired synthetic scenarios):** matched `6 / 6` in this test run.
+- **📦 Binary (`2` synthetic scenarios: `W+X` stripped `ELF64` + packed blob):** matched `2 / 2` in this test run.
 
 ---
 
 ## 🔐 Cryptography, Parser Safety & Auditability
 
-**Why zero external crates (`0` dependencies) — and how regulated deployments handle compliance:**
+**Cryptographic implementation and validation scope:**
 
-1. **Standardized, Constant-Time Mathematics (Not Custom Algorithms):**
-   - `shield-bundle` implements **FIPS 180-4 `SHA-256` / `SHA-512`** and **RFC 8032 `Ed25519`** using TweetNaCl's proven constant-time `gf = [i64; 16]` field arithmetic (`crates/shield-bundle/src/ed25519.rs`).
+1. **Standardized Algorithms (Not Custom Algorithms):**
+   - `shield-bundle` implements **FIPS 180-4 `SHA-256` / `SHA-512`** and **RFC 8032 `Ed25519`** using TweetNaCl-style `gf = [i64; 16]` field arithmetic (`crates/shield-bundle/src/ed25519.rs`).
    - Verified against official **FIPS 180-4** KATs (empty, `"abc"`, 448-bit multi-block), **RFC 8032 Section 7.1 Test Vectors 1, 2, and 3**, and exhaustive **64-byte single-bit flip rejection** across the entire signature.
    - Only **public-key verification** (`32-byte` root key passed via `--key`) runs on edge/air-gapped hosts; private signing seeds stay offline.
-2. **Swappable Crypto Boundary for FIPS 140-3 / National Standards:**
-   - All cryptographic operations are isolated behind `shield-bundle` (`verify_bundle`, `pack_bundle`, `SlotRegistry`). Regulated banking or defense deployments requiring a certified hardware/FIPS provider (`aws-lc-rs`, `ring`, or PKCS#11 HSM) can swap the backend in `shield-bundle` without modifying any detection, ingestion, or policy crate.
+2. **Certification boundary (Algorithms vs. FIPS 140-3 Module Validation):**
+   - Implementing standardized `Ed25519` and `SHA-256`/`SHA-512` algorithms and passing KAT test vectors does **not** constitute FIPS 140-3 cryptographic module validation, nor does it certify the product for banking, government, or defense use. Integration with a FIPS 140-3 validated cryptographic module or HSM requires separate engineering and validation.
 3. **Memory-Safe Untrusted Input Parsers:**
    - All parsers (`ELF`/`PE`/`Mach-O`, `pcap`, `Zeek TSV`, `JSONL`, `YARA`/`Sigma`/`Suricata`, `SHRL v2`, `auditd`, `AF_PACKET`, `RFC 6455` WebSocket) are implemented in safe Rust with explicit slice bounds, bounded loop/recursion depth, and zero `unsafe` blocks in parser paths.
 
@@ -200,7 +203,7 @@ All benchmarks below were measured on **1 CPU core** (`Apple M4 Max`, `aarch64` 
 ### Workspace Test & Deterministic Fuzzing Matrix (`35 / 35 PASS`)
 Every crate is verified in CI (`Debian 12`, `Debian 13`, `Ubuntu 24.04`) with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (`0` warnings), `cargo doc --workspace --no-deps --locked`, and `cargo test --release --workspace --locked` (**`35 passed, 0 failed`**):
 
-| Suite | Tests | Scope & Adversarial Coverage |
+| Suite | Tests | Scope & Test Counts |
 | :--- | :---: | :--- |
 | **`shield-bundle`** | `4` | FIPS 180-4 `SHA-256`/`SHA-512` KATs, RFC 8032 `Ed25519` Vectors 1–3, 64-byte bit-flip rejection, A/B rollback, **`2,000`** mutated `.shld` fuzz inputs |
 | **`shield-bytescope`** | `4` | `PyTorch <-> Rust INT8` parity, `ELF64` & `PE32+` `W+X` checks, `localize_hotspots`, **`2,000`** mutated binary fuzz inputs |
@@ -210,13 +213,13 @@ Every crate is verified in CI (`Debian 12`, `Debian 13`, `Ubuntu 24.04`) with `c
 | **`shield-core` / `ustate` / `policy` / `auth` / `cli`** | `16` | `256B` SoA passports (`3`), `Goose v3/v5` & `Novelty AE` parity (`3`), `StrictOffline` C-05 guardrails (`2`), `PBKDF2-600k` + `O_NOFOLLOW` + transactional rollback (`3`), CLI unit + HTTP persistence & secured Hub E2E (`5`) |
 
 ### Bare-Metal Linux Server Verification (`Ubuntu x86_64`, 40 Cores)
-Measured live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` present):
+These are observations from one test host and one local corpus, not independent detection validation or a capacity guarantee. Measured on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` present):
 
 | Command / Workload | Measured Result on Bare-Metal Linux (`x86_64`) |
 | :--- | :--- |
 | `shield-cli doctor --key <pub.hex> release/` | `OS: linux / x86_64`, **`6 / 6` Ed25519 `.shld v3` verified**, `Linux CO-RE BTF: true`, `/proc/stat: true` |
-| `shield-cli monitor` *(live OS processes)* | **`544` active Linux processes** scanned in **`74.71 ms`** (`137.3 µs/proc`), `0` false Tier-0 hits |
-| `shield-cli scan-dir --key <pub.hex> /usr/bin` *(real ELF64 corpus)* | **`709` system ELF binaries (`578.4 MB`)** scanned in **`26.93 s`** (1 core), **`0` false High/Critical alerts** (`max_score = 0.3616`) |
+| `shield-cli monitor` *(live OS processes)* | **`544` active Linux processes** scanned in **`74.71 ms`** (`137.3 µs/proc`), no Tier-0 alerts in this run |
+| `shield-cli scan-dir --key <pub.hex> /usr/bin` *(real ELF64 corpus)* | **`709` system ELF binaries (`578.4 MB`)** scanned in **`26.93 s`** (1 core), no High/Critical alerts in this corpus (`max_score = 0.3616`) |
 | `shield-cli bench-vs` | Network **`5/5`** (vs sig `2/5`), Host **`6/6`**, Binary **`2/2`**, Tier-0 **`14.5 ns/event`** (`68.88M ev/s/core`) |
 
 ### Release & Distribution Verification (`v0.1.1`)
@@ -225,7 +228,7 @@ Measured live on a bare-metal Linux host (`x86_64`, `/sys/kernel/btf/vmlinux` pr
 
 ---
 
-## 🖥️ Dashboard Monitoring & Active Blocking Configuration
+## 🖥️ Dashboard Monitoring & Optional Policy Response
 
 ### 1. Starting the Monitoring Dashboard
 
@@ -252,10 +255,13 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 - **Durable Across Restarts:** Restarting the Hub reloads `<out_dir>/auth_state.v1` and **preserves** all users, rotated passwords, node revocations, and audit history without opening a new bootstrap. Once `admin` rotates its password on `/change-password`, `<out_dir>/bootstrap.secret` is automatically deleted.
 - **TLS & Safe Bind Enforcement:** Non-loopback binds (`0.0.0.0:8787`) are refused unless `--tls-terminated` is passed (behind a TLS-terminating reverse proxy such as nginx/Caddy/Envoy, enabling `Secure` cookies). Plaintext agent shipping to non-loopback hosts is refused unless an SSH reverse tunnel / loopback is used (or `--allow-insecure-http` is explicitly passed).
 - **Explicit Trust Root (`--key` Required):** Production binaries contain **no** embedded default signing or verification keys. Always generate your own Ed25519 keypair via `shield-cli keygen` (`0600` seed) and pass `--key <pub.hex>` explicitly.
-- **Honest Runtime Scope Notes:**
-  - `--live-linux` performs periodic user-space polling (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs). Companion CO-RE eBPF C source is included in `crates/shield-sensors-linux/ebpf/shield_probe.bpf.c` for future kernel loader integration and is not auto-loaded by the CLI yet.
+- **Runtime & Deployment Scope Notes:**
+  - `shield-hub.service` runs a long-lived Hub daemon via `shield-cli hub`.
+  - `shield-cli watch --live-linux --cycles 0` runs a long-lived Linux signal-collection process that currently uses periodic user-space polling (`/proc`, `/proc/net/tcp`, `/tmp`, `/dev/shm`, and readable system logs).
+  - There is currently no separate packaged or installable `shield-agent.service` systemd unit; host collection is started and managed separately from the Hub installer.
+  - Companion CO-RE eBPF C source (`crates/shield-sensors-linux/ebpf/shield_probe.bpf.c`) is included in the repository, but `shield-cli` does not auto-load it and does not read its ring buffer.
   - Agent ingest authentication uses `Ed25519` + `timestamp` + anti-replay `nonce` with verified `X-Shield-Node-Id` body binding; `PQ-WOTS+` public roots are pinned at enrollment as an experimental primitive (not full NIST FIPS 205 SLH-DSA).
-  - SIMD NEON intrinsics accelerate `aarch64` builds (`Apple M4 Max` table above); `x86_64` builds use portable scalar loops (see the Linux `x86_64` verification table above).
+  - SIMD NEON intrinsics accelerate `aarch64` builds (`Apple M4 Max` microbenchmark table above); `x86_64` builds use portable scalar loops (see the Linux `x86_64` verification table above).
 
 ```bash
 # 1. Start the Hub on loopback (first run writes one-time admin secret to ./hub_data/bootstrap.secret [0600])
@@ -280,7 +286,7 @@ cat ./hub_data/bootstrap.secret
   --rules ./unified_rules.shld \
   ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
 ```
-- **`--live-linux`** streams real-time user-space process launches (`/proc`, skipping kernel `kworker` threads), new `LISTEN` and external `ESTABLISHED` TCP sockets (`/proc/net/tcp`), hot drop directories (`/tmp`, `/dev/shm`), and readable system logs (`/var/log/auth.log`, `/var/log/audit/audit.log`, or `--tail-log <path>`), signed with `Ed25519 + ts + nonce` alongside periodic host health heartbeats (`ONLINE` <= 90s / `STALE` 91–180s / `OFFLINE` > 180s).
+- **`--live-linux`** (typically run long-lived with `--cycles 0`) performs periodic user-space polling for process launches (`/proc`, skipping kernel `kworker` threads), new `LISTEN` and external `ESTABLISHED` TCP sockets (`/proc/net/tcp`), hot drop directories (`/tmp`, `/dev/shm`), and readable system logs (`/var/log/auth.log`, `/var/log/audit/audit.log`, or `--tail-log <path>`), signed with `Ed25519 + ts + nonce` alongside periodic host health heartbeats (`ONLINE` <= 90s / `STALE` 91–180s / `OFFLINE` > 180s). It does not load the repository's eBPF C source or read an eBPF ring buffer.
 
 ### 2. Configuring Active Blocking & Quarantine (`--strict`)
 
@@ -307,7 +313,7 @@ cat ./hub_data/bootstrap.secret
      --rules ./unified_rules.shld \
      ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
    ```
-   - When a **Critical** (`confidence >= 0.90`) or **High** (`confidence >= 0.85`) threat triggers and **`C-05` guardrails pass** (`telemetry_gap == false` and `effective_evidence_quality >= 0.70`), `shield-cli` automatically **moves the offending file** into `/var/lib/shield/quarantine/<sha256>_<name>.quarantined`, strips execute permissions (`chmod 0400`), writes a `.meta.json` forensic sidecar with the original path and `SHA-256`, and records `QUARANTINED -> <dest>` in the dashboard and `SHA-256` hash-chained ledger.
+   - When a configured **Critical** (`confidence >= 0.90`) or **High** (`confidence >= 0.85`) policy threshold is met and **`C-05` guardrails pass** (`telemetry_gap == false` and `effective_evidence_quality >= 0.70`), `shield-cli` can **move the matching file** into `/var/lib/shield/quarantine/<sha256>_<name>.quarantined`, strip execute permissions (`chmod 0400`), write a `.meta.json` sidecar with the original path and `SHA-256`, and record `QUARANTINED -> <dest>` in the dashboard and hash-chained ledger. Validate this workflow and false-positive handling before enabling it on production data.
    - For **CI/CD pipeline blocking**, use `shield-cli triage --key ./prod.pub --fail-on high <dir>` (exits with code `3` when findings meet or exceed the threshold).
 
 ---
@@ -324,7 +330,7 @@ Run `shield-cli --help` or `shield-cli --version` for global usage and build tar
 | `--ws <ip:port>` | off | Starts the offline HTTP + WebSocket dashboard, Prometheus `/metrics`, and `/api/state` JSON endpoint on `<ip:port>` (e.g. `127.0.0.1:8787`). |
 | `--tls-terminated` | off | Required when binding `--ws` to a non-loopback address (`0.0.0.0:8787`); asserts a TLS-terminating reverse proxy sits in front and enables `Secure` cookies. |
 | `--allow-insecure-http` | off | Explicit opt-in to allow plaintext HTTP `--ship-to` to a non-loopback Hub (not recommended outside trusted isolated LANs; prefer SSH tunnel or VPN/TLS). |
-| `--live-linux` | off | Enables real-time Linux host sensors: user-space `/proc` process launches (filters kernel `kworker` threads), `/proc/net/tcp` `LISTEN` & external `ESTABLISHED` sockets, hot drop directories (`/tmp`, `/dev/shm`), and readable `/var/log/auth.log` + `/var/log/audit/audit.log`. |
+| `--live-linux` | off | Enables periodic user-space polling of Linux host signals: `/proc` process launches (filters kernel `kworker` threads), `/proc/net/tcp` `LISTEN` & external `ESTABLISHED` sockets, hot drop directories (`/tmp`, `/dev/shm`), and readable `/var/log/auth.log` + `/var/log/audit/audit.log`. Does not load eBPF or read an eBPF ring buffer. |
 | `--tail-log <path>` | none | Tails an additional custom log file in real time (requires `--live-linux`), running `RulePack` + `auditd` + SSH/sudo pattern detection on newly appended lines. |
 | `--ship-to <host:port>` | off | Pushes signed telemetry (`{"kind":"metrics"}` heartbeats every cycle, even with `0` incidents) and live incidents (`{"kind":"incident"}`) to a remote Hub or `watch --auth` collector via `POST /api/ingest`. |
 | `--node-keys <dir>` | none | Directory containing the node's enrolled `node.ed25519.seed` (`0600`) and `node.pq_wots.root` generated by `shield-cli enroll`. Signs every outbound request with `Ed25519(ts || nonce || body)`. |
@@ -432,7 +438,7 @@ Then run Steps 4 and 5 identically via `ssh -J ops@bastion.corp.local ops@10.20.
 
 - **Supported platforms:** Debian / Ubuntu on `x86_64` (`amd64`) and `aarch64` (`arm64`) (`glibc` binaries).
 - **Requirements:** `root` / `sudo`, `systemd`, `curl`.
-- **Scope:** `scripts/install.sh` currently installs **the Hub role only** (`--role hub`). Remote agent enrollment with a one-time invite token is configured separately via `shield-cli enroll` + `watch`.
+- **Scope:** `scripts/install.sh` currently installs **only the Hub role** (`--role hub`), which runs a long-lived Hub daemon via `shield-hub.service` (`shield-cli hub`). There is currently no separate installable `shield-agent.service` systemd unit; long-lived Linux host collection (`shield-cli watch --live-linux --cycles 0`) and enrollment (`shield-cli enroll`) are configured separately.
 
 **Install the latest release:**
 ```bash
