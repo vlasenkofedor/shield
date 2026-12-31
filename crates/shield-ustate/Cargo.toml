@@ -1,6 +1,6 @@
 [package]
 name = "shield-ustate"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Zero-dependency pure-Rust SHIELD-Prime Goose-uCell (RWKV-7) FP32 & INT8 inference engine"
 

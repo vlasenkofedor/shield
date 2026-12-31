@@ -1,6 +1,6 @@
 [package]
 name = "shield-auth"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Zero-dependency Auth, PBKDF2-HMAC-SHA256 (600k), RBAC, NIST-aligned PQ-WOTS+ hybrid signatures, and Zero-Trust NodeRegistry"
 

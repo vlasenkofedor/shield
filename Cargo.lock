@@ -176,22 +176,22 @@ dependencies = [
 
 [[package]]
 name = "shield-auth"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "shield-bundle",
 ]
 
 [[package]]
 name = "shield-bundle"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "shield-bytescope"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "shield-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "shield-auth",
  "shield-bundle",
@@ -206,23 +206,23 @@ dependencies = [
 
 [[package]]
 name = "shield-core"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "shield-ingest"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "shield-policy"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "shield-rules"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "shield-sensors-linux"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aya",
  "libc",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "shield-ustate"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "syn"
