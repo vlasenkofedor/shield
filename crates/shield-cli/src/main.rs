@@ -11,7 +11,7 @@ use std::process;
 use std::time::Instant;
 
 use shield_auth::pq_wots::WotsKeypair;
-use shield_auth::{AuthEngine, DEFAULT_PBKDF2_ITERS};
+use shield_auth::{AuthEngine, DEFAULT_BOOTSTRAP_PASSWORD, DEFAULT_PBKDF2_ITERS};
 use shield_bundle::{ed25519, hex_encode, pack_bundle, sha256, verify_bundle, SlotRegistry, SUPPORTED_SCHEMA};
 use shield_bytescope::{inspect_structure, localize_hotspots, BinaryFormat, ByteScopeEngine};
 use shield_core::{EntityKind, EntityStore, EsdrRouter, RouteDecision, XorSieve};
@@ -1468,8 +1468,15 @@ fn cmd_watch(args: &[String]) {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let (auth, boot_pw) = AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now);
-            println!("[WATCH AUTH] One-time admin bootstrap password (must change on first login): {boot_pw}");
+            let (auth, boot_pw) = if std::env::var("SHIELD_RANDOM_BOOTSTRAP").is_ok() {
+                AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now)
+            } else {
+                (
+                    AuthEngine::bootstrap_with_password(DEFAULT_PBKDF2_ITERS, DEFAULT_BOOTSTRAP_PASSWORD, now),
+                    DEFAULT_BOOTSTRAP_PASSWORD.to_string(),
+                )
+            };
+            println!("[WATCH AUTH] Admin login: admin / {boot_pw} (must change on first login)");
             ws_server::OfflineWsServer::start_secured(addr, init, auth).expect("bind secured WS server")
         } else {
             ws_server::OfflineWsServer::start(addr, init).expect("bind WS server")
@@ -1743,11 +1750,18 @@ fn cmd_hub(args: &[String]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let (auth, boot_pw) = AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now);
+    let (auth, boot_pw) = if std::env::var("SHIELD_RANDOM_BOOTSTRAP").is_ok() {
+        AuthEngine::bootstrap_new(DEFAULT_PBKDF2_ITERS, now)
+    } else {
+        (
+            AuthEngine::bootstrap_with_password(DEFAULT_PBKDF2_ITERS, DEFAULT_BOOTSTRAP_PASSWORD, now),
+            DEFAULT_BOOTSTRAP_PASSWORD.to_string(),
+        )
+    };
     let init_html = render_offline_dashboard_html_with_fleet("SHIELD-Prime Multi-Host Hub", &[], "genesis", &[]);
     let srv = ws_server::OfflineWsServer::start_secured(bind_addr, init_html, auth).expect("bind hub server");
     println!("[HUB] Zero-Trust Multi-host collector listening on http://{}/ (login: /login, ingest: POST /api/ingest, metrics: GET /metrics)", srv.local_addr());
-    println!("[HUB BOOTSTRAP] One-time admin password (must be changed on first login): {boot_pw}");
+    println!("[HUB BOOTSTRAP] Admin login: admin / {boot_pw} (must change on first login)");
 
     let mut fleet_map: std::collections::BTreeMap<String, MetricsSnapshot> = std::collections::BTreeMap::new();
     let mut raw_ingested = String::new();

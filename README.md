@@ -244,11 +244,8 @@ Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row dis
 
 #### Multi-Host Zero-Trust Hub (`hub` + `enroll`) & First-Run Default Credentials
 - **Default Username:** `admin`
-- **Default Password (Zero Hardcoded Secrets):** On first start (`shield-cli hub` or `shield-cli watch --auth`), SHIELD-Prime generates a **one-time 20-character random bootstrap password** from `/dev/urandom` and prints it once to stdout:
-  ```text
-  [HUB BOOTSTRAP] One-time admin password (must be changed on first login): <20-char-random-password>
-  ```
-- **Forced Rotation:** Logging in at `/login` immediately redirects to `/change-password` where you must set a new password (`>= 8` characters, different from the bootstrap password) before any dashboard, WebSocket, or API route becomes accessible.
+- **Default Initial Password:** `SHIELD-Prime-Init!` *(forced to be changed on first login at `/change-password`, minimum 8 characters and different from the initial password)*
+- **Production Random Bootstrap (Optional):** Set `SHIELD_RANDOM_BOOTSTRAP=1` before starting `hub` or `watch --auth` to generate a random 20-character one-time password from `/dev/urandom` instead of the default initial password.
 
 ```bash
 # 1. Start the Hub (prints the one-time 20-char bootstrap password for 'admin')

@@ -10,6 +10,8 @@ use std::io::Read;
 
 use shield_bundle::{ed25519, hex_encode, sha256};
 
+/// Default initial bootstrap password (must be rotated on first login at `/change-password`).
+pub const DEFAULT_BOOTSTRAP_PASSWORD: &str = "SHIELD-Prime-Init!";
 /// OWASP 2024+ recommended iteration count for `PBKDF2-HMAC-SHA256`.
 pub const DEFAULT_PBKDF2_ITERS: u32 = 600_000;
 /// Session idle timeout (15 minutes).
@@ -178,6 +180,14 @@ impl AuthEngine {
     #[must_use]
     pub fn bootstrap_new(pbkdf2_iters: u32, now_sec: u64) -> (Self, String) {
         let bootstrap_pw = random_password_20();
+        let engine = Self::bootstrap_with_password(pbkdf2_iters, &bootstrap_pw, now_sec);
+        (engine, bootstrap_pw)
+    }
+
+    /// Initializes an [`AuthEngine`] with a specified initial bootstrap password for `admin`
+    /// (`must_change_password = true`).
+    #[must_use]
+    pub fn bootstrap_with_password(pbkdf2_iters: u32, bootstrap_pw: &str, now_sec: u64) -> Self {
         let mut engine = Self {
             pbkdf2_iters,
             users: HashMap::new(),
@@ -204,7 +214,7 @@ impl AuthEngine {
             },
         );
         engine.record_audit("SYSTEM", "BOOTSTRAP_ADMIN", "admin", now_sec);
-        (engine, bootstrap_pw)
+        engine
     }
 
     /// Authenticates a user with brute-force lockout protection (5 failures / 5m -> 15m lockout).
