@@ -193,6 +193,7 @@ version = "0.1.2"
 name = "shield-cli"
 version = "0.1.2"
 dependencies = [
+ "libc",
  "shield-auth",
  "shield-bundle",
  "shield-bytescope",

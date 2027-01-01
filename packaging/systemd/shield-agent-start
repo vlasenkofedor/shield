@@ -67,6 +67,7 @@ cfg_rules_bundle=""
 cfg_allowlist=""
 cfg_tail_log=""
 cfg_quarantine_dir=""
+cfg_kill_processes=""
 cfg_strict=""
 cfg_ship_to=""
 cfg_node_keys_dir=""
@@ -118,6 +119,7 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
     SHIELD_ALLOWLIST) cfg_allowlist="$val" ;;
     SHIELD_TAIL_LOG) cfg_tail_log="$val" ;;
     SHIELD_QUARANTINE_DIR) cfg_quarantine_dir="$val" ;;
+    SHIELD_KILL_PROCESSES) cfg_kill_processes="$val" ;;
     SHIELD_STRICT) cfg_strict="$val" ;;
     SHIELD_SHIP_TO) cfg_ship_to="$val" ;;
     SHIELD_NODE_KEYS_DIR) cfg_node_keys_dir="$val" ;;
@@ -156,8 +158,14 @@ fi
 [[ "$ebpf" == 0 || "$ebpf" == 1 ]] || fail_config "SHIELD_EBPF must be 0 or 1"
 [[ "$strict_mode" == 0 || "$strict_mode" == 1 ]] || \
   fail_config "SHIELD_STRICT must be 0 or 1"
+readonly kill_processes="${cfg_kill_processes:-0}"
+[[ "$kill_processes" == 0 || "$kill_processes" == 1 ]] || \
+  fail_config "SHIELD_KILL_PROCESSES must be 0 or 1"
 [[ "$allow_insecure_http" == 0 || "$allow_insecure_http" == 1 ]] || \
   fail_config "SHIELD_ALLOW_INSECURE_HTTP must be 0 or 1"
+if [[ "$kill_processes" == 1 && "$strict_mode" != 1 && -z "$cfg_quarantine_dir" ]]; then
+  fail_config "SHIELD_KILL_PROCESSES=1 requires SHIELD_STRICT=1 or SHIELD_QUARANTINE_DIR"
+fi
 
 args=(watch --key "$public_key" --live-linux --cycles 0 --interval-ms "$interval_ms" --tag "$tag" "$bundle" "$watch_dir" "$out_dir")
 if [[ "$ebpf" == 1 ]]; then
@@ -180,6 +188,9 @@ if [[ -n "$cfg_quarantine_dir" ]]; then
   args+=(--quarantine-dir "$cfg_quarantine_dir" --strict)
 elif [[ "$strict_mode" == 1 ]]; then
   args+=(--strict)
+fi
+if [[ "$kill_processes" == 1 ]]; then
+  args+=(--kill-processes)
 fi
 if [[ -n "$cfg_ship_to" ]]; then
   readonly node_keys_dir="${cfg_node_keys_dir:-/var/lib/shield-agent/node_keys}"

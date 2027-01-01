@@ -1826,6 +1826,103 @@ fn parse_proc_uid_euid(pid: u32) -> (u32, u32) {
     (0, 0)
 }
 
+fn proc_start_time_ticks(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let close = stat.rfind(')')?;
+    stat.get(close + 1..)?
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn process_event_id(pid: u32) -> String {
+    match proc_start_time_ticks(pid) {
+        Some(start_time) => format!("pid:{pid}:start:{start_time}"),
+        None => format!("pid:{pid}"),
+    }
+}
+
+fn parse_process_event_id(value: &str) -> Option<(u32, u64)> {
+    let mut parts = value.split(':');
+    if parts.next()? != "pid" {
+        return None;
+    }
+    let pid = parts.next()?.parse().ok()?;
+    if parts.next()? != "start" {
+        return None;
+    }
+    let start_time = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((pid, start_time))
+}
+
+#[cfg(target_os = "linux")]
+fn kill_process_if_unchanged(pid: u32, expected_start_time: u64) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    if pid <= 1 || pid == process::id() {
+        return Err(format!("refusing to terminate protected pid {pid}"));
+    }
+
+    let pid_arg = libc::pid_t::try_from(pid)
+        .map_err(|_| format!("pid {pid} is outside the Linux pid range"))?;
+    // SAFETY: pid and flags are scalar arguments required by pidfd_open.
+    let raw_pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_arg, 0) };
+    if raw_pidfd < 0 {
+        return Err(format!(
+            "pidfd_open failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let raw_pidfd = libc::c_int::try_from(raw_pidfd).map_err(|_| {
+        // SAFETY: raw_pidfd is the descriptor returned by pidfd_open.
+        unsafe { libc::syscall(libc::SYS_close, raw_pidfd) };
+        "pidfd_open returned an invalid descriptor".to_string()
+    })?;
+    // SAFETY: pidfd_open returned a newly owned descriptor, transferred to OwnedFd here.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw_pidfd) };
+
+    if proc_start_time_ticks(pid) != Some(expected_start_time) {
+        return Err("process identity changed or exited before termination".to_string());
+    }
+
+    // SAFETY: pidfd is an open process descriptor; null siginfo and zero flags are valid.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<c_void>(),
+            0,
+        )
+    };
+    let error = (result < 0).then(std::io::Error::last_os_error);
+
+    match error {
+        Some(error) => Err(format!("pidfd_send_signal failed: {error}")),
+        None => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn kill_process_if_unchanged(_pid: u32, _expected_start_time: u64) -> Result<(), String> {
+    Err("process termination is supported only on Linux".to_string())
+}
+
+fn process_target(bundle: &EvidenceBundle) -> Option<(u32, u64)> {
+    if bundle.model_version != "live-linux-proc" && bundle.model_version != "live-linux-ebpf-exec" {
+        return None;
+    }
+    bundle
+        .event_ids
+        .iter()
+        .find_map(|event_id| parse_process_event_id(event_id))
+}
+
 fn fmt_ipv4(ip: [u8; 4]) -> String {
     format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
 }
@@ -1997,7 +2094,7 @@ fn poll_live_linux_events(
             telemetry_gap: false,
             graph_truncated: false,
             mitre_tags,
-            event_ids: vec![format!("pid:{pid}")],
+            event_ids: vec![process_event_id(*pid)],
             artifact_offset: None,
             summary: format!(
                 "[{} | {}] [PROC] pid={} ppid={} uid={}/{} comm={} parent={} exe={} cmd={}",
@@ -2192,6 +2289,12 @@ fn poll_live_linux_events(
         let events = probe.drain_events();
         let drained_count = events.len();
         for event in events.into_iter().take(MAX_EBPF_EVENTS_PER_CYCLE) {
+            let process_event = match &event {
+                SensorEvent::ProcessExec { pid, .. } | SensorEvent::ProcessPtrace { pid, .. } => {
+                    Some(process_event_id(*pid))
+                }
+                _ => None,
+            };
             let (model_version, severity, confidence, mitre_tags, detail, telemetry_gap) =
                 match event {
                     SensorEvent::ProcessExec {
@@ -2366,7 +2469,7 @@ fn poll_live_linux_events(
                 telemetry_gap,
                 graph_truncated: false,
                 mitre_tags,
-                event_ids: vec![format!("ebpf:{seq}")],
+                event_ids: vec![process_event.unwrap_or_else(|| format!("ebpf:{seq}"))],
                 artifact_offset: None,
                 summary: format!(
                     "[{} | {}] [eBPF] {detail}",
@@ -2508,12 +2611,26 @@ fn cmd_watch(args: &[String]) {
     let (opt_tail_log, rest) = strip_named_flag(&rest, "--tail-log");
     let (live_linux, rest) = has_flag(&rest, "--live-linux");
     let (ebpf_enabled, rest) = has_flag(&rest, "--ebpf");
+    let (kill_processes, rest) = has_flag(&rest, "--kill-processes");
     let (strict, rest) = has_flag(&rest, "--strict");
     let (auth_enabled, rest) = has_flag(&rest, "--auth");
     let (tls_terminated, rest) = has_flag(&rest, "--tls-terminated");
     let (allow_insecure_http, rest) = has_flag(&rest, "--allow-insecure-http");
     if rest.len() != 3 {
-        eprintln!("Usage: shield-cli watch --key <pub.hex> [--auth] [--tls-terminated] [--allow-insecure-http] [--live-linux [--ebpf]] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        eprintln!("Usage: shield-cli watch --key <pub.hex> [--auth] [--tls-terminated] [--allow-insecure-http] [--live-linux [--ebpf]] [--kill-processes --strict --live-linux] [--tail-log <path>] [--strict] [--quarantine-dir <dir>] [--ws 127.0.0.1:8787] [--ship-to host:port] [--node-keys <dir>] [--tag env] [--allowlist allow.txt] [--cycles N] [--interval-ms MS] [--rules <rules.shld>] <bytescope.shld> <watch_dir> <out_dir>");
+        process::exit(2);
+    }
+    if kill_processes && !strict {
+        eprintln!("shield-cli: --kill-processes requires --strict");
+        process::exit(2);
+    }
+    if kill_processes && !live_linux {
+        eprintln!("shield-cli: --kill-processes requires --live-linux");
+        process::exit(2);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if kill_processes {
+        eprintln!("shield-cli: --kill-processes is supported only on Linux");
         process::exit(2);
     }
     if ebpf_enabled && !live_linux {
@@ -2876,6 +2993,29 @@ fn cmd_watch(args: &[String]) {
                 }
                 bundle.telemetry_gap |= cycle_gap;
                 let action = policy.evaluate(&bundle);
+                if action == PolicyAction::KillProcess {
+                    if kill_processes {
+                        match process_target(&bundle) {
+                            Some((pid, start_time)) => {
+                                match kill_process_if_unchanged(pid, start_time) {
+                                    Ok(()) => bundle
+                                        .summary
+                                        .push_str(&format!(" | PROCESS SIGKILL SENT (pid={pid})")),
+                                    Err(error) => bundle.summary.push_str(&format!(
+                                        " | PROCESS KILL FAILED (pid={pid}): {error}"
+                                    )),
+                                }
+                            }
+                            None => bundle.summary.push_str(
+                                " | PROCESS KILL SKIPPED (no verified live process target)",
+                            ),
+                        }
+                    } else {
+                        bundle
+                            .summary
+                            .push_str(" | PROCESS TERMINATION DISABLED (--kill-processes is off)");
+                    }
+                }
                 let ecs = bundle.to_ecs_json();
                 let mut chain_in = Vec::with_capacity(32 + ecs.len());
                 chain_in.extend_from_slice(&prev_hash);

@@ -133,9 +133,11 @@ Each supplied event, network flow, or binary artifact passes through determinist
 | **Any mode** | `telemetry_gap == true` **or** `effective_evidence_quality() < 0.70` | **`AlertOnly`** *(C-05 fallback when evidence is incomplete)* |
 | `ObserveOnly` *(default)* | Any severity (unless `auto_response_enabled && Critical && conf >= 0.95`) | **`AlertOnly`** *(or `QuarantineRequested`)* |
 | `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on network flow (`SURICATA:` / `T1071`) | **`DropFlow`** |
-| `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on host process | **`KillProcess`** |
+| `StrictOffline` (`--strict`) | `Critical` + `conf >= 0.90` on a live host-process event | **`KillProcess`** |
 | `StrictOffline` (`--strict`) | `High`/`Critical` + `conf >= 0.85` on binary artifact (`BS-CAP-*` / `artifact_offset`) | **`IsolateArtifact`** |
 | `StrictOffline` (`--strict`) | `High`/`Critical` + `conf >= 0.85` (other) | **`QuarantineRequested`** |
+
+These are policy decisions. `--strict` alone does not send `SIGKILL`: process termination also requires `--kill-processes --live-linux`. File quarantine requires `--quarantine-dir`.
 
 ### 3. Response Output When a Threat Triggers
 
@@ -244,11 +246,10 @@ Starts a local loopback HTTP + WebSocket dashboard (`127.0.0.1:8787`), Prometheu
   --rules ./unified_rules.shld \
   ./bytescope_elf_ed25519.shld ./watch_in ./watch_out
 ```
-Open `http://127.0.0.1:8787/` in your browser. Every **Critical / High** row displays full forensic telemetry:
-- **Exact absolute file path** and **byte offset** (`path=/abs/path/to/file @ 0x0`)
-- **Artifact `SHA-256`** digest and binary format (`ELF64` / `PE` / `Mach-O` / log)
-- **Matched rule IDs & MITRE ATT&CK tags** (`rules=[SIG-REV@0x0]`, `T1059.004`)
-- **Enforcement result** (`AlertOnly` or `QUARANTINED -> /quarantine/...`)
+Open `http://127.0.0.1:8787/` in your browser. **Critical / High** rows show the telemetry available for that evidence type:
+- **File detections:** absolute path, byte offset, `SHA-256`, binary format, matched rules, and MITRE ATT&CK tags.
+- **Process detections:** PID/PPID, user IDs, command name, executable path, command line, matched rules, and MITRE ATT&CK tags.
+- **Enforcement result:** `AlertOnly`, `QUARANTINED -> /quarantine/...`, or `PROCESS SIGKILL SENT (pid=...)` when process termination is enabled.
 
 #### Multi-Host Zero-Trust Hub (`hub` + `enroll`) & Persistent First-Run Bootstrap
 - **No Hardcoded Default Password:** On first launch against a new `<out_dir>`, `hub` or `watch --auth` generates a cryptographically random 20-character one-time password for `admin` from `/dev/urandom`, writes it with `0600` permissions (`O_NOFOLLOW`) to `<out_dir>/bootstrap.secret`, and persists salted `PBKDF2-HMAC-SHA256` password hashes, enrolled/revoked nodes, and the audit chain in `<out_dir>/auth_state.v1` (`0600`).
@@ -290,9 +291,9 @@ cat ./hub_data/bootstrap.secret
 - **`--live-linux`** (typically run long-lived with `--cycles 0`) performs periodic user-space polling for process/socket snapshots, hot drop directories (`/tmp`, `/dev/shm`), and readable system logs (`/var/log/auth.log`, `/var/log/audit/audit.log`, or `--tail-log <path>`). Polling complements eBPF and remains available on kernels without BTF.
 - **`--ebpf`** (requires `--live-linux`) loads the embedded CO-RE object and attaches to process exec, ptrace syscall, and IPv4 connect-attempt tracepoints. It requires Linux 5.8+, kernel BTF, and `CAP_BPF` + `CAP_PERFMON` or root. Startup fails visibly when prerequisites are unavailable; there is no silent fallback. Ring-buffer or userspace queue drops are reported as telemetry gaps.
 
-### 2. Configuring Active Blocking & Quarantine (`--strict`)
+### 2. Configuring Active Blocking, Quarantine & Process Termination
 
-**SHIELD-Prime** defaults to **`ObserveOnly`** (never modifies files or kills processes). Follow this 3-stage rollout to enable active blocking safely:
+**SHIELD-Prime** defaults to **`ObserveOnly`** (never modifies files or kills processes). Follow this staged rollout to enable active blocking safely:
 
 1. **Stage 1 — Shadow / Sandbox (`ObserveOnly`):** Run `watch` without `--strict` and inspect **Top Noisy Rules** in the dashboard.
 2. **Stage 2 — Suppress Legitimate Noise (`--allowlist`):** Create `allow.txt` to suppress verified benign artifacts/rules (all suppressions remain counted in `suppressed_allowlist` for auditability):
@@ -316,6 +317,7 @@ cat ./hub_data/bootstrap.secret
      ./bytescope_elf_ed25519.shld /var/incoming /var/lib/shield/out
    ```
    - When a configured **Critical** (`confidence >= 0.90`) or **High** (`confidence >= 0.85`) policy threshold is met and **`C-05` guardrails pass** (`telemetry_gap == false` and `effective_evidence_quality >= 0.70`), `shield-cli` can **move the matching file** into `/var/lib/shield/quarantine/<sha256>_<name>.quarantined`, strip execute permissions (`chmod 0400`), write a `.meta.json` sidecar with the original path and `SHA-256`, and record `QUARANTINED -> <dest>` in the dashboard and hash-chained ledger. Validate this workflow and false-positive handling before enabling it on production data.
+4. **Optional — Enable process termination (`--kill-processes`):** Add `--live-linux --strict --kill-processes` to `watch`. This flag is off by default and requires both `--live-linux` and `--strict`. It sends `SIGKILL` only for a live process event classified as `KillProcess` after policy thresholds and `C-05` guardrails pass. The agent checks the process start time and uses a Linux pidfd before signaling, so a recycled PID is not targeted. The event summary records `PROCESS SIGKILL SENT` or why termination was skipped. This option requires Linux pidfd support and permission to signal the target process; it does not replace file quarantine.
    - For **CI/CD pipeline blocking**, use `shield-cli triage --key ./prod.pub --fail-on high <dir>` (exits with code `3` when findings meet or exceed the threshold).
 
 ---
@@ -342,8 +344,9 @@ Run `shield-cli --help` or `shield-cli --version` for global usage and build tar
 | `--interval-ms <MS>` | `1000` | Polling & heartbeat interval in milliseconds (e.g. `5000` = 5 seconds, `10000` = 10 seconds). |
 | `--rules <rules.shld>` | none | Signed `SHRL v2` rule bundle (compiled from YARA / Sigma / Suricata) verified via Ed25519 before loading. |
 | `--allowlist <file>` | none | Path to allowlist file (`rule:<id>`, `comm:<name>`, `sha256:<hex>`). Suppressed hits are still counted in `suppressed_allowlist`. |
-| `--strict` | off | Switches policy engine from `ObserveOnly` to `StrictOffline` (enables active enforcement when `C-05` guardrails pass). |
+| `--strict` | off | Switches policy evaluation from `ObserveOnly` to `StrictOffline`. File quarantine also requires `--quarantine-dir`; process termination also requires `--kill-processes --live-linux`. |
 | `--quarantine-dir <dir>` | none | Destination directory for active file quarantine when `--strict` triggers (`chmod 0400` + `.meta.json` sidecar). |
+| `--kill-processes` | off | Sends `SIGKILL` to a verified live Linux process when strict policy returns `KillProcess`; requires `--strict --live-linux` and Linux pidfd support. |
 
 #### `shield-cli hub`, `enroll`, and `triage` Flags
 | Command | Flags | Description |
@@ -513,7 +516,7 @@ sudo -u shield-agent /usr/local/bin/shield-cli enroll \
 ```
 
 **Step 4 — Review `/etc/shield-agent/agent.env` and enable ONE profile:**
-Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). By default, `--strict` and quarantine are **disabled**. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
+Verify paths in `/etc/shield-agent/agent.env` (`0640 root:shield-agent`; uncomment `SHIELD_RULES_BUNDLE`, `SHIELD_SHIP_TO`, and `SHIELD_NODE_KEYS_DIR` if used). By default, `--strict`, quarantine, and process termination are **disabled**. Set `SHIELD_STRICT=1` and `SHIELD_KILL_PROCESSES=1` to enable process termination in the systemd agent; `SHIELD_QUARANTINE_DIR` continues to enable strict file quarantine. If required keys, bundles, or `0600` enrollment seed are missing, `/usr/local/libexec/shield-agent-start` exits with status `78` (`EX_CONFIG`) and systemd does not crash-loop.
 
 - **Start Polling-only profile (zero capabilities):**
   ```bash

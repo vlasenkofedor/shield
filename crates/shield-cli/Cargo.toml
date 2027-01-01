@@ -14,3 +14,6 @@ shield-bytescope = { path = "../shield-bytescope" }
 shield-bundle = { path = "../shield-bundle" }
 shield-auth = { path = "../shield-auth" }
 shield-policy = { path = "../shield-policy" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
