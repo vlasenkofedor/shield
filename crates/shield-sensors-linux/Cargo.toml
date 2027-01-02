@@ -1,6 +1,6 @@
 [package]
 name = "shield-sensors-linux"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Linux eBPF/audit/procfs/AF_PACKET sensor adapters and bounded telemetry health ring"
 

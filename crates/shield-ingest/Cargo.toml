@@ -1,6 +1,6 @@
 [package]
 name = "shield-ingest"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Zero-dependency pure-Rust streaming parsers for libpcap, Zeek TSV, and JSONL telemetry"
 
