@@ -634,10 +634,10 @@ impl AuthEngine {
         }
         self.record_audit(&uname, "PASSWORD_CHANGED", &uname, now_sec);
         self.save_state()?;
-        if uname == "admin" {
-            if let Some(ref dir) = self.state_dir {
-                let _ = std::fs::remove_file(dir.join("bootstrap.secret"));
-            }
+        if uname == "admin"
+            && let Some(ref dir) = self.state_dir
+        {
+            let _ = std::fs::remove_file(dir.join("bootstrap.secret"));
         }
         Ok(())
     }
@@ -714,16 +714,16 @@ impl AuthEngine {
         if !constant_time_eq_bytes(sess.csrf_token.as_bytes(), csrf.as_bytes()) {
             return Err(AuthError::InvalidCsrf);
         }
-        if let Some(u) = self.users.get(target_user) {
-            if u.role == Role::Admin {
-                let active_admins = self
-                    .users
-                    .values()
-                    .filter(|x| x.role == Role::Admin && !x.disabled)
-                    .count();
-                if active_admins <= 1 {
-                    return Err(AuthError::CannotRemoveLastAdmin);
-                }
+        if let Some(u) = self.users.get(target_user)
+            && u.role == Role::Admin
+        {
+            let active_admins = self
+                .users
+                .values()
+                .filter(|x| x.role == Role::Admin && !x.disabled)
+                .count();
+            if active_admins <= 1 {
+                return Err(AuthError::CannotRemoveLastAdmin);
             }
         }
         self.users.remove(target_user);
@@ -1076,10 +1076,10 @@ fn random_password_20() -> Result<String, AuthError> {
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), AuthError> {
-    if let Ok(md) = std::fs::symlink_metadata(dir) {
-        if md.file_type().is_symlink() || !md.is_dir() {
-            return Err(AuthError::PersistenceError);
-        }
+    if let Ok(md) = std::fs::symlink_metadata(dir)
+        && (md.file_type().is_symlink() || !md.is_dir())
+    {
+        return Err(AuthError::PersistenceError);
     }
     std::fs::create_dir_all(dir).map_err(|_| AuthError::PersistenceError)?;
     #[cfg(unix)]
@@ -1126,10 +1126,10 @@ const fn unix_o_nofollow() -> i32 {
 
 fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AuthError> {
     use std::io::Write;
-    if let Ok(md) = std::fs::symlink_metadata(path) {
-        if md.file_type().is_symlink() || !md.is_file() {
-            return Err(AuthError::PersistenceError);
-        }
+    if let Ok(md) = std::fs::symlink_metadata(path)
+        && (md.file_type().is_symlink() || !md.is_file())
+    {
+        return Err(AuthError::PersistenceError);
     }
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
